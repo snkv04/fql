@@ -1,13 +1,13 @@
 """Generate and submit Slurm scripts for the network-freezing ablation of fql_plan (offline-to-online RL).
 
 For each (configuration, freeze arm, seed) in the cartesian product, one script is written to
-slurm_scripts/generated/freeze_sweep/. Each job trains fql_plan from scratch (offline_steps offline + online_steps
+slurm_scripts/generated/<sweep_name>/. Each job trains fql_plan from scratch (offline_steps offline + online_steps
 online) and freezes the arm's networks only during online fine-tuning (--agent.freeze_*_online), so that all networks
 are still learned offline. Online data are collected and evaluations are run with the planner (H=plan_horizon,
 N=plan_samples), so that the dynamics model affects the actions.
 
 Each (configuration, arm) gets its own run group, <run_group_prefix>_<env>[_<tag>]_<arm>, so that its seeds are grouped
-together on disk (exp/fql/<run_group>/) and in W&B.
+together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B.
 
 Example:
     python submit_freeze_sweep.py --dry_run
@@ -31,10 +31,15 @@ flags.DEFINE_string('run_group_prefix', 'freeze', 'Prefix of the run groups.')
 flags.DEFINE_string(
     'extra_flags', '', 'Additional flags passed to main.py in every job (e.g., "--eval_interval=200000").'
 )
+flags.DEFINE_string(
+    'sweep_name',
+    'freeze_sweep',
+    'Name of the sweep: folder of the generated scripts (slurm_scripts/generated/<sweep_name>/) and of the runs '
+    '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
+)
 flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without submitting them with sbatch.')
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
-SCRIPT_DIR = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', 'freeze_sweep')
 
 # (environment, alpha, discount, tag). The tag is a short description of the configuration used in the run group
 # instead of alpha and discount (None: no tag; the environment must then appear only once).
@@ -101,6 +106,7 @@ python main.py \\
     --agent.plan_samples={plan_samples} \\
     --collect_with_planner \\
     --eval_with_planner \\
+    --save_subdir=sweeps/{sweep_name} \\
     --run_group={run_group} \\
     --seed={seed}{freeze_flags}{extra_flags}
 """
@@ -124,7 +130,8 @@ def main(_):
         float(alpha), float(discount)  # Check that the hyperparameters are numbers.
 
     agent_name = os.path.splitext(os.path.basename(FLAGS.agent))[0]
-    os.makedirs(SCRIPT_DIR, exist_ok=True)
+    script_dir = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', FLAGS.sweep_name)
+    os.makedirs(script_dir, exist_ok=True)
     if not FLAGS.dry_run:
         os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
 
@@ -133,7 +140,7 @@ def main(_):
     for (env_name, alpha, discount, tag), (arm_name, frozen), seed in jobs:
         config_name = get_config_name(env_name, tag)
         run_group = f'{FLAGS.run_group_prefix}_{config_name}_{arm_name}'
-        script_path = os.path.join(SCRIPT_DIR, f'train_{agent_name}_{config_name}_{arm_name}_sd{seed}.sh')
+        script_path = os.path.join(script_dir, f'train_{agent_name}_{config_name}_{arm_name}_sd{seed}.sh')
         if os.path.exists(script_path):
             logging.warning('Overwriting existing script %s.', script_path)
 
@@ -148,6 +155,7 @@ def main(_):
             discount=discount,
             plan_horizon=FLAGS.plan_horizon,
             plan_samples=FLAGS.plan_samples,
+            sweep_name=FLAGS.sweep_name,
             run_group=run_group,
             seed=seed,
             freeze_flags=freeze_flags,

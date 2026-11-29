@@ -1,9 +1,9 @@
 """Generate and submit Slurm scripts for a hyperparameter sweep of main.py.
 
-One script is written to slurm_scripts/generated/hyperparameter_sweep/ for each (environment, alpha, discount, seed) in
+One script is written to slurm_scripts/generated/<sweep_name>/ for each (environment, alpha, discount, seed) in
 the cartesian product. Each (environment, alpha, discount) gets its own run group,
-<run_group_prefix>_<env>_a<alpha>_g<discount>, so that its seeds are grouped together on disk (exp/fql/<run_group>/)
-and in W&B.
+<run_group_prefix>_<env>_a<alpha>_g<discount>, so that its seeds are grouped together on disk
+(exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B.
 
 Example:
     python submit_train_sweep.py --dry_run
@@ -38,6 +38,12 @@ flags.DEFINE_integer('online_steps', 1000000, 'Number of online steps (0: offlin
 flags.DEFINE_string('run_group_prefix', 'sweep', 'Prefix of the run groups.')
 flags.DEFINE_string(
     'extra_flags', '', 'Additional flags passed to main.py in every job (e.g., "--eval_interval=200000").'
+)
+flags.DEFINE_string(
+    'sweep_name',
+    'hyperparameter_sweep',
+    'Name of the sweep: folder of the generated scripts (slurm_scripts/generated/<sweep_name>/) and of the runs '
+    '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
 )
 flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without submitting them with sbatch.')
 
@@ -82,6 +88,7 @@ python main.py \\
     --online_steps={online_steps} \\
     --agent.alpha={alpha} \\
     --agent.discount={discount} \\
+    --save_subdir=sweeps/{sweep_name} \\
     --run_group={run_group} \\
     --seed={seed}{extra_flags}
 """
@@ -97,7 +104,7 @@ def main(_):
         float(value)  # Check that the hyperparameters are numbers.
 
     agent_name = os.path.splitext(os.path.basename(FLAGS.agent))[0]
-    script_dir = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', 'hyperparameter_sweep')
+    script_dir = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', FLAGS.sweep_name)
     os.makedirs(script_dir, exist_ok=True)
     if not FLAGS.dry_run:
         os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
@@ -119,6 +126,7 @@ def main(_):
             online_steps=FLAGS.online_steps,
             alpha=alpha,
             discount=discount,
+            sweep_name=FLAGS.sweep_name,
             run_group=run_group,
             seed=seed,
             extra_flags=extra_flags,
