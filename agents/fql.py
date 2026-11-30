@@ -167,11 +167,11 @@ class FQLAgent(flax.struct.PyTreeNode):
         }
 
     @jax.jit
-    def total_loss(self, batch, grad_params, rng=None, bc_batch=None, critic_batch=None):
+    def total_loss(self, batch, grad_params, rng=None, bc_batch=None, critic_batch=None, dynamics_batch=None):
         """Compute the total loss.
 
         The one-step policy is trained on `batch`. The BC flow and critic are trained on `bc_batch` and
-        `critic_batch`, respectively, which default to `batch`.
+        `critic_batch`, respectively, which default to `batch`. `dynamics_batch` is unused (see FQL-plan).
         """
         info = {}
         rng = rng if rng is not None else self.rng
@@ -219,12 +219,19 @@ class FQLAgent(flax.struct.PyTreeNode):
         return frozen_modules
 
     @jax.jit
-    def update(self, batch, bc_batch=None, critic_batch=None):
+    def update(self, batch, bc_batch=None, critic_batch=None, dynamics_batch=None):
         """Update the agent and return a new agent with information dictionary."""
         new_rng, rng = jax.random.split(self.rng)
 
         def loss_fn(grad_params):
-            return self.total_loss(batch, grad_params, rng=rng, bc_batch=bc_batch, critic_batch=critic_batch)
+            return self.total_loss(
+                batch,
+                grad_params,
+                rng=rng,
+                bc_batch=bc_batch,
+                critic_batch=critic_batch,
+                dynamics_batch=dynamics_batch,
+            )
 
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
 

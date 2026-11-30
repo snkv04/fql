@@ -111,6 +111,12 @@ flags.DEFINE_enum(
     finetuning_buffer_names,
     'Buffer for the FQL critic batch during online fine-tuning.',
 )
+flags.DEFINE_enum(
+    'dynamics_finetuning_buffer',
+    None,
+    finetuning_buffer_names,
+    'Buffer for the fql_plan dynamics model batch during online fine-tuning (default: --actor_finetuning_buffer).',
+)
 
 config_flags.DEFINE_config_file('agent', 'agents/fql.py', lock_config=False)
 
@@ -118,15 +124,15 @@ config_flags.DEFINE_config_file('agent', 'agents/fql.py', lock_config=False)
 FQL_AGENTS = ['fql', 'fql_plan']
 
 
-def update_agent(agent, batch, config, i, bc_batch=None, critic_batch=None):
+def update_agent(agent, batch, config, i, bc_batch=None, critic_batch=None, dynamics_batch=None):
     """Update the agent on a batch and return the new agent and update info.
 
-    For FQL (and FQL-plan), the BC flow and critic are trained on `bc_batch` and `critic_batch` (default: `batch`).
-    Other agents ignore `bc_batch` and `critic_batch`.
+    For FQL (and FQL-plan), the BC flow and critic are trained on `bc_batch` and `critic_batch` (default: `batch`), and
+    FQL-plan's dynamics model on `dynamics_batch` (default: `batch`). Other agents only use `batch`.
     """
     if config['agent_name'] in FQL_AGENTS:
         logging.info(f'Update step {i}')
-        return agent.update(batch, bc_batch=bc_batch, critic_batch=critic_batch)
+        return agent.update(batch, bc_batch=bc_batch, critic_batch=critic_batch, dynamics_batch=dynamics_batch)
     if config['agent_name'] == 'rebrac':
         # ReBRAC updates the actor only every `actor_freq` steps.
         return agent.update(batch, full_update=(i % config['actor_freq'] == 0))
@@ -179,11 +185,17 @@ def main(_):
         assert 'singletask' in FLAGS.env_name, 'Rendering is currently only supported for OGBench environments.'
     assert FLAGS.utd_ratio >= 1, 'UTD ratio must be a positive integer.'
     assert FLAGS.warmup_steps >= 0, 'Warmup steps must be a nonnegative integer.'
+    if FLAGS.dynamics_finetuning_buffer is None:
+        FLAGS.dynamics_finetuning_buffer = FLAGS.actor_finetuning_buffer
+    elif FLAGS.dynamics_finetuning_buffer != FLAGS.actor_finetuning_buffer:
+        assert FLAGS.agent['agent_name'] == 'fql_plan', '--dynamics_finetuning_buffer is only supported for fql_plan.'
+        assert not FLAGS.balanced_sampling, '--balanced_sampling overrides --dynamics_finetuning_buffer.'
     if FLAGS.warmup_steps > 0:
         assert FLAGS.balanced_sampling or 'online' in [
             FLAGS.actor_finetuning_buffer,
             FLAGS.bc_finetuning_buffer,
             FLAGS.critic_finetuning_buffer,
+            FLAGS.dynamics_finetuning_buffer,
         ], 'Warm start requires at least one network to use the online buffer.'
     if FLAGS.online_steps > 0:
         assert 'visual' not in FLAGS.env_name, 'Online fine-tuning is currently not supported for visual environments.'
@@ -334,22 +346,30 @@ def main(_):
                         }
                         bc_batch = batch
                         critic_batch = batch
+                        dynamics_batch = batch
                     else:
                         # Sample once per distinct buffer, so networks that use the same buffer share a batch.
                         buffer_names = [
                             FLAGS.actor_finetuning_buffer,
                             FLAGS.bc_finetuning_buffer,
                             FLAGS.critic_finetuning_buffer,
+                            FLAGS.dynamics_finetuning_buffer,
                         ]
                         batches = {
                             name: finetuning_buffers[name].sample(config['batch_size'])
                             for name in dict.fromkeys(buffer_names)
                         }
-                        batch, bc_batch, critic_batch = [batches[name] for name in buffer_names]
+                        batch, bc_batch, critic_batch, dynamics_batch = [batches[name] for name in buffer_names]
 
                 with timer('update'):
                     agent, update_info = update_agent(
-                        agent, batch, config, i, bc_batch=bc_batch, critic_batch=critic_batch
+                        agent,
+                        batch,
+                        config,
+                        i,
+                        bc_batch=bc_batch,
+                        critic_batch=critic_batch,
+                        dynamics_batch=dynamics_batch,
                     )
                     if FLAGS.accurate_profiling:
                         # Wait for the (asynchronous) update, so that it is timed here.

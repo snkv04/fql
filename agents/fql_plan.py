@@ -80,14 +80,16 @@ class FQLPlanAgent(FQLAgent):
         }
 
     @jax.jit
-    def total_loss(self, batch, grad_params, rng=None, bc_batch=None, critic_batch=None):
+    def total_loss(self, batch, grad_params, rng=None, bc_batch=None, critic_batch=None, dynamics_batch=None):
         """Compute the total loss (FQL loss + dynamics loss).
 
-        The dynamics model has its own parameters, so adding its loss does not change the FQL updates.
+        The dynamics model has its own parameters, so adding its loss does not change the FQL updates. It is trained on
+        `dynamics_batch`, which defaults to `batch` (the one-step policy's batch).
         """
         loss, info = super().total_loss(batch, grad_params, rng=rng, bc_batch=bc_batch, critic_batch=critic_batch)
 
-        dynamics_loss, dynamics_info = self.dynamics_loss(batch, grad_params)
+        dynamics_batch = batch if dynamics_batch is None else dynamics_batch
+        dynamics_loss, dynamics_info = self.dynamics_loss(dynamics_batch, grad_params)
         for k, v in dynamics_info.items():
             info[f'dynamics/{k}'] = v
 
