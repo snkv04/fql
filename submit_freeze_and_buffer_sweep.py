@@ -1,0 +1,202 @@
+"""Generate and submit Slurm scripts for the freezing and fine-tuning buffer ablation of fql_plan (offline-to-online).
+
+For each (configuration, arm, seed) in the cartesian product, one script is written to
+slurm_scripts/generated/<sweep_name>/. Each job trains fql_plan from scratch (offline_steps offline + online_steps
+online, with utd_ratio updates per online step). Online data are collected and evaluations are run with the planner
+(H=plan_horizon, N=plan_samples). The arms only differ in online fine-tuning:
+- combined*: all networks are trained on the combined buffer (offline dataset + online data), optionally with the BC
+  flow or the dynamics model frozen (--agent.freeze_*_online).
+- online / online_wu*: all networks (including the dynamics model) are trained only on online data, optionally after a
+  warm start (--warmup_steps) that only collects data. The warm start counts toward online_steps.
+- mixed_*: some networks are trained only on online data and the others on the combined buffer.
+- balanced, balanced_utd4: RLPD-style sampling (--balanced_sampling); every batch of all networks is half offline
+  dataset, half online data. balanced_utd4 also uses 4 updates per online step.
+
+Each (configuration, arm) gets its own run group, <run_group_prefix>_<env>_<arm>, so that its seeds are grouped
+together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B.
+
+Example:
+    python submit_freeze_and_buffer_sweep.py --dry_run
+"""
+
+import itertools
+import os
+import subprocess
+
+from absl import app, flags, logging
+
+from utils.sweep_utils import get_env_extra_flags, get_env_tag
+
+FLAGS = flags.FLAGS
+
+flags.DEFINE_list('seeds', ['0'], 'Training seeds.')
+flags.DEFINE_string('agent', 'agents/fql_plan.py', 'Agent config file (--agent).')
+flags.DEFINE_integer('offline_steps', 1000000, 'Number of offline steps.')
+flags.DEFINE_integer('online_steps', 1000000, 'Number of online steps (including warm start steps).')
+flags.DEFINE_integer('utd_ratio', 1, 'Update-to-data ratio during online fine-tuning (unless the arm sets its own).')
+flags.DEFINE_integer('plan_horizon', 10, 'Planning horizon H for online data collection and evaluation.')
+flags.DEFINE_integer('plan_samples', 32, 'Number of planning candidates N for online data collection and evaluation.')
+flags.DEFINE_string('run_group_prefix', 'freeze-buffer', 'Prefix of the run groups.')
+flags.DEFINE_string(
+    'extra_flags', '', 'Additional flags passed to main.py in every job (e.g., "--eval_interval=200000").'
+)
+flags.DEFINE_string(
+    'sweep_name',
+    'freeze_and_buffer_sweep',
+    'Name of the sweep: folder of the generated scripts (slurm_scripts/generated/<sweep_name>/) and of the runs '
+    '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
+)
+flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without submitting them with sbatch.')
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# (environment, alpha, discount). Environment-specific flags (e.g., q_agg, buffer_size) come from ENV_EXTRA_FLAGS in
+# utils/sweep_utils.py.
+CONFIGS = [
+    ('cube-double-play-singletask-task1-v0', '3000', '0.99'),
+    ('cube-double-play-singletask-task2-v0', '1000', '0.99'),
+    ('cube-triple-play-singletask-task1-v0', '300', '0.99'),
+    ('antmaze-large-navigate-singletask-task1-v0', '10', '0.99'),
+    ('antmaze-large-navigate-singletask-task2-v0', '100', '0.995'),
+]
+
+# Trains all networks (actor, BC flow, critic, and dynamics model) only on online data during online fine-tuning.
+ONLINE_BUFFER_FLAGS = [
+    '--actor_finetuning_buffer=online',
+    '--bc_finetuning_buffer=online',
+    '--critic_finetuning_buffer=online',
+    '--dynamics_finetuning_buffer=online',
+]
+
+# Arm name -> flags passed to main.py. An arm's --utd_ratio replaces the --utd_ratio of this script.
+ARMS = {
+    'combined': [],
+    'combined_frz-bc': ['--agent.freeze_bc_online=True'],
+    'combined_frz-dyn': ['--agent.freeze_dynamics_online=True'],
+    'online': ONLINE_BUFFER_FLAGS,
+    **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
+    # Actor and critic on online data only; BC flow and dynamics model on the combined buffer.
+    'mixed_online-ac': [
+        '--actor_finetuning_buffer=online',
+        '--critic_finetuning_buffer=online',
+        '--bc_finetuning_buffer=combined',
+        '--dynamics_finetuning_buffer=combined',
+    ],
+    # Dynamics model on online data only; actor, BC flow, and critic on the combined buffer.
+    'mixed_online-dyn': ['--dynamics_finetuning_buffer=online'],
+    # RLPD-style sampling: every batch (of all networks) is half offline dataset, half online data.
+    'balanced': ['--balanced_sampling=1'],
+    'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
+}
+
+SCRIPT_TEMPLATE = """#!/bin/bash
+
+#SBATCH --output={repo_dir}/slurm_logs/%x_%j.out
+#SBATCH --error={repo_dir}/slurm_logs/%x_%j.err
+
+#SBATCH --time=48:00:00
+#SBATCH --mem=32G
+#SBATCH --partition=gpus
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=4
+
+# Print Slurm job info
+echo "===== Slurm job info ====="
+echo "Job: ${{SLURM_JOB_NAME}} (${{SLURM_JOB_ID}})"
+echo "Node(s): ${{SLURM_JOB_NODELIST}} (running on $(hostname))"
+echo "Started: $(date)"
+echo "SBATCH directives:"
+grep '^#SBATCH' "$0" | sed 's/^#SBATCH /    /'
+echo "CUDA_VISIBLE_DEVICES: ${{CUDA_VISIBLE_DEVICES:-<unset>}}"
+nvidia-smi -L 2>/dev/null
+echo "=========================="
+
+export MUJOCO_GL=osmesa  # To enable headless rendering
+
+# Freezing and fine-tuning buffer ablation (generated by submit_freeze_and_buffer_sweep.py).
+cd {repo_dir}/
+source .venv/bin/activate
+unset LD_LIBRARY_PATH  # use .venv's own CUDA libs, not text-planning's from ~/.bashrc
+export LD_LIBRARY_PATH=$HOME/.mujoco/mujoco210/bin  # MuJoCo 2.1.0 for mujoco_py (needed by D4RL)
+export MUJOCO_PY_FORCE_CPU=1  # Use mujoco_py's CPU build on GPU nodes (only D4RL physics needs it; no rendering)
+export TMPDIR=/cs/data/people/svangaru/tmp  # Node-local /ltmp can be full
+mkdir -p "$TMPDIR"
+python main.py \\
+    --agent={agent} \\
+    --env_name={env_name} \\
+    --offline_steps={offline_steps} \\
+    --online_steps={online_steps} \\
+    --utd_ratio={utd_ratio} \\
+    --agent.alpha={alpha} \\
+    --agent.discount={discount} \\
+    --agent.plan_horizon={plan_horizon} \\
+    --agent.plan_samples={plan_samples} \\
+    --collect_with_planner \\
+    --eval_with_planner \\
+    --save_subdir=sweeps/{sweep_name} \\
+    --run_group={run_group} \\
+    --seed={seed}{extra_flags}
+"""
+
+
+def main(_):
+    assert FLAGS.online_steps > 0, 'The arms only differ in online fine-tuning (--online_steps must be positive).'
+    env_tags = [get_env_tag(env_name) for env_name, _, _ in CONFIGS]
+    assert len(set(env_tags)) == len(env_tags), f'Each environment must appear only once in CONFIGS: {env_tags}'
+    for _, alpha, discount in CONFIGS:
+        float(alpha), float(discount)  # Check that the hyperparameters are numbers.
+    for arm_name, arm_flags in ARMS.items():
+        for flag in arm_flags:
+            if flag.startswith('--warmup_steps='):
+                warmup_steps = int(flag.split('=')[1])
+                assert warmup_steps < FLAGS.online_steps, f'Arm {arm_name} warms up for all online steps.'
+
+    agent_name = os.path.splitext(os.path.basename(FLAGS.agent))[0]
+    script_dir = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', FLAGS.sweep_name)
+    os.makedirs(script_dir, exist_ok=True)
+    if not FLAGS.dry_run:
+        os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
+
+    jobs = list(itertools.product(CONFIGS, ARMS.items(), FLAGS.seeds))
+    for (env_name, alpha, discount), (arm_name, arm_flags), seed in jobs:
+        env_tag = get_env_tag(env_name)
+        run_group = f'{FLAGS.run_group_prefix}_{env_tag}_{arm_name}'
+        script_path = os.path.join(script_dir, f'train_{agent_name}_{env_tag}_{arm_name}_sd{seed}.sh')
+        if os.path.exists(script_path):
+            logging.warning('Overwriting existing script %s.', script_path)
+
+        arm_utd_flags = [flag for flag in arm_flags if flag.startswith('--utd_ratio=')]
+        utd_ratio = arm_utd_flags[-1].split('=')[1] if arm_utd_flags else FLAGS.utd_ratio
+        arm_flags = [flag for flag in arm_flags if not flag.startswith('--utd_ratio=')]
+        extra_flags = arm_flags + get_env_extra_flags(env_name) + FLAGS.extra_flags.split()
+        script = SCRIPT_TEMPLATE.format(
+            repo_dir=REPO_DIR,
+            agent=FLAGS.agent,
+            env_name=env_name,
+            offline_steps=FLAGS.offline_steps,
+            online_steps=FLAGS.online_steps,
+            utd_ratio=utd_ratio,
+            alpha=alpha,
+            discount=discount,
+            plan_horizon=FLAGS.plan_horizon,
+            plan_samples=FLAGS.plan_samples,
+            sweep_name=FLAGS.sweep_name,
+            run_group=run_group,
+            seed=seed,
+            extra_flags=''.join(f' \\\n    {flag}' for flag in extra_flags),
+        )
+        with open(script_path, 'w') as f:
+            f.write(script)
+        os.chmod(script_path, 0o755)
+
+        if FLAGS.dry_run:
+            print(f'[dry run] {script_path}')
+        else:
+            result = subprocess.run(['sbatch', script_path], check=True, capture_output=True, text=True)
+            print(f'{result.stdout.strip()} ({script_path})')
+
+    print(f'{len(jobs)} jobs ({"written" if FLAGS.dry_run else "submitted"}).')
+
+
+if __name__ == '__main__':
+    app.run(main)

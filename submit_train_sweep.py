@@ -15,6 +15,8 @@ import subprocess
 
 from absl import app, flags, logging
 
+from utils.sweep_utils import get_env_extra_flags, get_env_tag
+
 FLAGS = flags.FLAGS
 
 flags.DEFINE_list(
@@ -94,11 +96,6 @@ python main.py \\
 """
 
 
-def get_env_tag(env_name):
-    """Return a short name of the environment for run groups and script names (e.g., cube-double-play)."""
-    return env_name.replace('-singletask', '').removesuffix('-v0')
-
-
 def main(_):
     for value in FLAGS.alphas + FLAGS.discounts:
         float(value)  # Check that the hyperparameters are numbers.
@@ -109,10 +106,10 @@ def main(_):
     if not FLAGS.dry_run:
         os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
 
-    extra_flags = ''.join(f' \\\n    {flag}' for flag in FLAGS.extra_flags.split())
     jobs = list(itertools.product(FLAGS.envs, FLAGS.alphas, FLAGS.discounts, FLAGS.seeds))
     for env_name, alpha, discount, seed in jobs:
         env_tag = get_env_tag(env_name)
+        extra_flags = get_env_extra_flags(env_name) + FLAGS.extra_flags.split()
         run_group = f'{FLAGS.run_group_prefix}_{env_tag}_a{alpha}_g{discount}'
         script_path = os.path.join(script_dir, f'train_{agent_name}_{env_tag}_a{alpha}_g{discount}_sd{seed}.sh')
         if os.path.exists(script_path):
@@ -129,7 +126,7 @@ def main(_):
             sweep_name=FLAGS.sweep_name,
             run_group=run_group,
             seed=seed,
-            extra_flags=extra_flags,
+            extra_flags=''.join(f' \\\n    {flag}' for flag in extra_flags),
         )
         with open(script_path, 'w') as f:
             f.write(script)
