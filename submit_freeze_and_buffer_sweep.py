@@ -25,7 +25,7 @@ import subprocess
 
 from absl import app, flags, logging
 
-from utils.sweep_utils import get_env_extra_flags, get_env_tag
+from utils.sweep_utils import find_completed_run, get_env_extra_flags, get_env_tag, get_queued_job_names
 
 FLAGS = flags.FLAGS
 
@@ -47,6 +47,12 @@ flags.DEFINE_string(
     '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
 )
 flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without submitting them with sbatch.')
+flags.DEFINE_bool(
+    'force',
+    False,
+    'Whether to also submit jobs that already completed (a run of the seed with timing.json in the run group) or that '
+    'are pending or running in Slurm (a job with the same name). Otherwise, these jobs are skipped.',
+)
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -157,11 +163,28 @@ def main(_):
     if not FLAGS.dry_run:
         os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
 
+    queued_job_names = set() if FLAGS.force else get_queued_job_names()
     jobs = list(itertools.product(CONFIGS, ARMS.items(), FLAGS.seeds))
+    num_skipped = 0
     for (env_name, alpha, discount), (arm_name, arm_flags), seed in jobs:
         env_tag = get_env_tag(env_name)
         run_group = f'{FLAGS.run_group_prefix}_{env_tag}_{arm_name}'
-        script_path = os.path.join(script_dir, f'train_{agent_name}_{env_tag}_{arm_name}_sd{seed}.sh')
+        script_name = f'train_{agent_name}_{env_tag}_{arm_name}_sd{seed}.sh'
+        script_path = os.path.join(script_dir, script_name)
+
+        # Skip jobs that already completed or are pending or running (unless --force).
+        if not FLAGS.force:
+            run_group_dir = os.path.join(REPO_DIR, 'exp', 'fql', 'sweeps', FLAGS.sweep_name, run_group)
+            completed_run = find_completed_run(run_group_dir, seed)
+            if completed_run is not None:
+                print(f'[skip: completed] {script_name} ({completed_run})')
+                num_skipped += 1
+                continue
+            if script_name in queued_job_names:
+                print(f'[skip: pending or running] {script_name}')
+                num_skipped += 1
+                continue
+
         if os.path.exists(script_path):
             logging.warning('Overwriting existing script %s.', script_path)
 
@@ -195,7 +218,8 @@ def main(_):
             result = subprocess.run(['sbatch', script_path], check=True, capture_output=True, text=True)
             print(f'{result.stdout.strip()} ({script_path})')
 
-    print(f'{len(jobs)} jobs ({"written" if FLAGS.dry_run else "submitted"}).')
+    num_jobs = len(jobs) - num_skipped
+    print(f'{num_jobs} jobs {"written" if FLAGS.dry_run else "submitted"}, {num_skipped} skipped (of {len(jobs)}).')
 
 
 if __name__ == '__main__':
