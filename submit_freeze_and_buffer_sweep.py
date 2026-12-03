@@ -4,8 +4,9 @@ For each (configuration, arm, seed) in the cartesian product, one script is writ
 slurm_scripts/generated/<sweep_name>/. Each job trains fql_plan from scratch (offline_steps offline + online_steps
 online, with utd_ratio updates per online step). Online data are collected and evaluations are run with the planner
 (H=plan_horizon, N=plan_samples). The arms only differ in online fine-tuning:
-- combined*: all networks are trained on the combined buffer (offline dataset + online data), optionally with the BC
-  flow or the dynamics model frozen (--agent.freeze_*_online).
+- combined*: all networks are trained on the combined buffer (offline dataset + online data), optionally with some
+  networks frozen (--agent.freeze_*_online). combined_no-plan acts with the one-step policy (H=0, N=1, as in FQL)
+  instead of the planner.
 - online / online_wu*: all networks (including the dynamics model) are trained only on online data, optionally after a
   warm start (--warmup_steps) that only collects data. The warm start counts toward online_steps.
 - mixed_*: some networks are trained only on online data and the others on the combined buffer.
@@ -79,6 +80,12 @@ ARMS = {
     'combined': [],
     'combined_frz-bc': ['--agent.freeze_bc_online=True'],
     'combined_frz-dyn': ['--agent.freeze_dynamics_online=True'],
+    'combined_frz-bc-dyn': ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
+    'combined_frz-critic': ['--agent.freeze_critic_online=True'],
+    'combined_frz-actor': ['--agent.freeze_actor_online=True'],
+    # Default FQL behavior: no planner for data collection and evaluation (H=0, N=1). The dynamics model is still
+    # trained, but it never affects the actions, and its loss does not change the FQL updates.
+    'combined_no-plan': [],
     'online': ONLINE_BUFFER_FLAGS,
     **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
     # Actor and critic on online data only; BC flow and dynamics model on the combined buffer.
@@ -94,6 +101,8 @@ ARMS = {
     'balanced': ['--balanced_sampling=1'],
     'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
 }
+# Arms that act with the one-step policy instead of the planner.
+NO_PLANNER_ARMS = {'combined_no-plan'}
 
 SCRIPT_TEMPLATE = """#!/bin/bash
 
@@ -136,9 +145,7 @@ python main.py \\
     --agent.alpha={alpha} \\
     --agent.discount={discount} \\
     --agent.plan_horizon={plan_horizon} \\
-    --agent.plan_samples={plan_samples} \\
-    --collect_with_planner \\
-    --eval_with_planner \\
+    --agent.plan_samples={plan_samples} \\{planner_flags}
     --save_subdir=sweeps/{sweep_name} \\
     --run_group={run_group} \\
     --seed={seed}{extra_flags}
@@ -192,6 +199,7 @@ def main(_):
         utd_ratio = arm_utd_flags[-1].split('=')[1] if arm_utd_flags else FLAGS.utd_ratio
         arm_flags = [flag for flag in arm_flags if not flag.startswith('--utd_ratio=')]
         extra_flags = arm_flags + get_env_extra_flags(env_name) + FLAGS.extra_flags.split()
+        use_planner = arm_name not in NO_PLANNER_ARMS
         script = SCRIPT_TEMPLATE.format(
             repo_dir=REPO_DIR,
             agent=FLAGS.agent,
@@ -201,8 +209,9 @@ def main(_):
             utd_ratio=utd_ratio,
             alpha=alpha,
             discount=discount,
-            plan_horizon=FLAGS.plan_horizon,
-            plan_samples=FLAGS.plan_samples,
+            plan_horizon=FLAGS.plan_horizon if use_planner else 0,
+            plan_samples=FLAGS.plan_samples if use_planner else 1,
+            planner_flags='\n    --collect_with_planner \\\n    --eval_with_planner \\' if use_planner else '',
             sweep_name=FLAGS.sweep_name,
             run_group=run_group,
             seed=seed,
