@@ -81,6 +81,19 @@ flags.DEFINE_integer(
     'Whether to use balanced (half offline, half online) sampling for online fine-tuning, mainly for RLPD. '
     'Overrides the *_finetuning_buffer flags.',
 )
+flags.DEFINE_float(
+    'anchor_fraction',
+    1.0,
+    'With --balanced_sampling, the offline half of each batch is sampled from a fixed "anchor" subset with this '
+    'fraction of the offline dataset, chosen once with --seed (1: the whole dataset). Ignored without '
+    '--balanced_sampling.',
+)
+flags.DEFINE_enum(
+    'anchor_unit',
+    'episodes',
+    ['episodes', 'transitions'],
+    'Whether the anchor subset (--anchor_fraction) consists of randomly chosen whole episodes or transitions.',
+)
 flags.DEFINE_integer(
     'utd_ratio',
     1,
@@ -166,6 +179,21 @@ def use_planner_for(flag_name, config):
     return True
 
 
+def get_anchor_idxs(dataset, fraction, unit, seed):
+    """Return the indices of a random subset with `fraction` of the dataset's episodes or transitions.
+
+    The subset is chosen with its own random generator (seeded with `seed`), so it is the same for all runs with the
+    same seed and does not change the global random state.
+    """
+    rng = np.random.default_rng(seed)
+    if unit == 'transitions':
+        num_anchor = max(1, round(fraction * dataset.size))
+        return np.sort(rng.choice(dataset.size, num_anchor, replace=False))
+    num_episodes = len(dataset.initial_locs)
+    episodes = np.sort(rng.choice(num_episodes, max(1, round(fraction * num_episodes)), replace=False))
+    return np.concatenate([np.arange(dataset.initial_locs[e], dataset.terminal_locs[e] + 1) for e in episodes])
+
+
 def main(_):
     # Set up logger.
     exp_name = get_exp_name(FLAGS.seed)
@@ -185,6 +213,7 @@ def main(_):
         assert 'singletask' in FLAGS.env_name, 'Rendering is currently only supported for OGBench environments.'
     assert FLAGS.utd_ratio >= 1, 'UTD ratio must be a positive integer.'
     assert FLAGS.warmup_steps >= 0, 'Warmup steps must be a nonnegative integer.'
+    assert 0 < FLAGS.anchor_fraction <= 1, '--anchor_fraction must be in (0, 1].'
     if FLAGS.dynamics_finetuning_buffer is None:
         FLAGS.dynamics_finetuning_buffer = FLAGS.actor_finetuning_buffer
     elif FLAGS.dynamics_finetuning_buffer != FLAGS.actor_finetuning_buffer:
@@ -212,6 +241,17 @@ def main(_):
         dict(train_dataset), size=max(FLAGS.buffer_size, train_dataset.size + 1)
     )
     finetuning_buffers = dict(offline=train_dataset, combined=combined_buffer, online=online_buffer)
+    # Anchor subset of the offline dataset for balanced sampling (None: the whole dataset).
+    anchor_idxs = None
+    if FLAGS.balanced_sampling and FLAGS.anchor_fraction < 1:
+        anchor_idxs = get_anchor_idxs(train_dataset, FLAGS.anchor_fraction, FLAGS.anchor_unit, FLAGS.seed)
+        logging.info(
+            'Anchor: %d of %d offline transitions (%s, fraction %g).',
+            len(anchor_idxs),
+            train_dataset.size,
+            FLAGS.anchor_unit,
+            FLAGS.anchor_fraction,
+        )
     # Set p_aug and frame_stack.
     for dataset in [train_dataset, val_dataset, online_buffer, combined_buffer]:
         if dataset is not None:
@@ -338,8 +378,13 @@ def main(_):
             for _ in range(0 if in_warmup else FLAGS.utd_ratio):
                 with timer('buffer_sample'):
                     if FLAGS.balanced_sampling:
-                        # Half-and-half sampling from the offline dataset and the online buffer.
-                        dataset_batch = train_dataset.sample(config['batch_size'] // 2)
+                        # Half-and-half sampling from the offline dataset (or its anchor subset)
+                        # and the online buffer.
+                        if anchor_idxs is None:
+                            dataset_batch = train_dataset.sample(config['batch_size'] // 2)
+                        else:
+                            idxs = anchor_idxs[np.random.randint(len(anchor_idxs), size=config['batch_size'] // 2)]
+                            dataset_batch = train_dataset.sample(config['batch_size'] // 2, idxs=idxs)
                         online_batch = online_buffer.sample(config['batch_size'] // 2)
                         batch = {
                             k: np.concatenate([dataset_batch[k], online_batch[k]], axis=0) for k in dataset_batch

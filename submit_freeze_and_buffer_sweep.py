@@ -11,8 +11,10 @@ online, with utd_ratio updates per online step). Online data are collected and e
   warm start (--warmup_steps) that only collects data. The warm start counts toward online_steps. online_frz-*
   instead freeze some networks (--agent.freeze_*_online) and train the others only on online data.
 - mixed_*: some networks are trained only on online data and the others on the combined buffer.
-- balanced, balanced_utd4: RLPD-style sampling (--balanced_sampling); every batch of all networks is half offline
-  dataset, half online data. balanced_utd4 also uses 4 updates per online step.
+- balanced*: RLPD-style sampling (--balanced_sampling); every batch of all networks is half offline dataset, half
+  online data. balanced_utd4 also uses 4 updates per online step. balanced_anchor-<unit>-<pct>pct samples the offline
+  half only from a fixed anchor with <pct>% of the offline dataset's episodes or transitions (--anchor_fraction,
+  --anchor_unit).
 
 Each (configuration, arm) gets its own run group, <run_group_prefix>_<env>_<arm>, so that its seeds are grouped
 together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B.
@@ -108,6 +110,17 @@ ARMS = {
     # RLPD-style sampling: every batch (of all networks) is half offline dataset, half online data.
     'balanced': ['--balanced_sampling=1'],
     'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
+    # RLPD-style sampling whose offline half comes from a fixed anchor subset of the offline dataset (chosen with the
+    # seed): <pct>% of its episodes or transitions.
+    **{
+        f'balanced_anchor-{unit}-{pct}pct': [
+            '--balanced_sampling=1',
+            f'--anchor_fraction={pct / 100}',
+            f'--anchor_unit={unit}',
+        ]
+        for unit in ['episodes', 'transitions']
+        for pct in [1, 3, 10, 30]
+    },
 }
 # Arms with their own (planning horizon H, number of candidates N) instead of (--plan_horizon, --plan_samples). With
 # (0, 1), the arm acts with the one-step policy instead of the planner.
