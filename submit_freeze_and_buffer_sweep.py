@@ -6,9 +6,10 @@ online, with utd_ratio updates per online step). Online data are collected and e
 (H=plan_horizon, N=plan_samples). The arms only differ in online fine-tuning:
 - combined*: all networks are trained on the combined buffer (offline dataset + online data), optionally with some
   networks frozen (--agent.freeze_*_online). combined_no-plan acts with the one-step policy (H=0, N=1, as in FQL)
-  instead of the planner.
+  instead of the planner, and combined_no-rollout picks the best of 32 one-step-policy actions by Q (H=0, N=32).
 - online / online_wu*: all networks (including the dynamics model) are trained only on online data, optionally after a
-  warm start (--warmup_steps) that only collects data. The warm start counts toward online_steps.
+  warm start (--warmup_steps) that only collects data. The warm start counts toward online_steps. online_frz-*
+  instead freeze some networks (--agent.freeze_*_online) and train the others only on online data.
 - mixed_*: some networks are trained only on online data and the others on the combined buffer.
 - balanced, balanced_utd4: RLPD-style sampling (--balanced_sampling); every batch of all networks is half offline
   dataset, half online data. balanced_utd4 also uses 4 updates per online step.
@@ -86,7 +87,14 @@ ARMS = {
     # Default FQL behavior: no planner for data collection and evaluation (H=0, N=1). The dynamics model is still
     # trained, but it never affects the actions, and its loss does not change the FQL updates.
     'combined_no-plan': [],
+    # Best-of-N by Q without model rollouts (H=0, N=32): the planner scores N one-step-policy actions with Q(s, a) and
+    # takes the best one, so the dynamics model never affects the actions.
+    'combined_no-rollout': [],
     'online': ONLINE_BUFFER_FLAGS,
+    # Online data only for the networks that are not frozen during online fine-tuning.
+    'online_frz-bc': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True'],
+    'online_frz-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_dynamics_online=True'],
+    'online_frz-bc-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
     **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
     # Actor and critic on online data only; BC flow and dynamics model on the combined buffer.
     'mixed_online-ac': [
@@ -101,8 +109,9 @@ ARMS = {
     'balanced': ['--balanced_sampling=1'],
     'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
 }
-# Arms that act with the one-step policy instead of the planner.
-NO_PLANNER_ARMS = {'combined_no-plan'}
+# Arms with their own (planning horizon H, number of candidates N) instead of (--plan_horizon, --plan_samples). With
+# (0, 1), the arm acts with the one-step policy instead of the planner.
+ARM_PLAN_SETTINGS = {'combined_no-plan': (0, 1), 'combined_no-rollout': (0, 32)}
 
 SCRIPT_TEMPLATE = """#!/bin/bash
 
@@ -199,7 +208,8 @@ def main(_):
         utd_ratio = arm_utd_flags[-1].split('=')[1] if arm_utd_flags else FLAGS.utd_ratio
         arm_flags = [flag for flag in arm_flags if not flag.startswith('--utd_ratio=')]
         extra_flags = arm_flags + get_env_extra_flags(env_name) + FLAGS.extra_flags.split()
-        use_planner = arm_name not in NO_PLANNER_ARMS
+        plan_horizon, plan_samples = ARM_PLAN_SETTINGS.get(arm_name, (FLAGS.plan_horizon, FLAGS.plan_samples))
+        use_planner = (plan_horizon, plan_samples) != (0, 1)
         script = SCRIPT_TEMPLATE.format(
             repo_dir=REPO_DIR,
             agent=FLAGS.agent,
@@ -209,8 +219,8 @@ def main(_):
             utd_ratio=utd_ratio,
             alpha=alpha,
             discount=discount,
-            plan_horizon=FLAGS.plan_horizon if use_planner else 0,
-            plan_samples=FLAGS.plan_samples if use_planner else 1,
+            plan_horizon=plan_horizon,
+            plan_samples=plan_samples,
             planner_flags='\n    --collect_with_planner \\\n    --eval_with_planner \\' if use_planner else '',
             sweep_name=FLAGS.sweep_name,
             run_group=run_group,
