@@ -112,7 +112,8 @@ def setup_wandb(
 ):
     """Set up Weights & Biases for logging."""
     wandb_output_dir = tempfile.mkdtemp()
-    tags = [group] if group is not None else None
+    # W&B tags must be at most 64 characters (groups can be longer), so longer groups are not added as tags.
+    tags = [group] if group is not None and len(group) <= 64 else None
 
     init_kwargs = dict(
         config=get_flag_dict(),
