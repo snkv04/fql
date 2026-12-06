@@ -137,6 +137,8 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 #SBATCH --partition=gpus
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
+# Every job on gpu2601 has failed immediately (exit code 0:53, no logs).
+#SBATCH --exclude=gpu2601
 
 # Print Slurm job info
 echo "===== Slurm job info ====="
