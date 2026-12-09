@@ -11,3 +11,4 @@ exp/
 slurm_logs/
 slurm_scripts/
 wandb/
+figures/
