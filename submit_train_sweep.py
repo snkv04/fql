@@ -26,9 +26,12 @@ flags.DEFINE_list(
         # 'antmaze-medium-explore-singletask-v0',
         # 'cube-double-play-singletask-v0',
         # 'cube-double-noisy-singletask-v0',
-        'cube-double-play-singletask-task3-v0',
-        'cube-double-play-singletask-task4-v0',
-        'cube-double-play-singletask-task5-v0',
+        # 'cube-double-play-singletask-task3-v0',
+        # 'cube-double-play-singletask-task4-v0',
+        # 'cube-double-play-singletask-task5-v0',
+        'cube-triple-play-singletask-task3-v0',
+        'cube-triple-play-singletask-task4-v0',
+        'cube-triple-play-singletask-task5-v0',
     ],
     'Environment (dataset) names.',
 )
@@ -70,6 +73,8 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 #SBATCH --partition=gpus
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
+# Every job on gpu2601 has failed immediately (exit code 0:53, no logs), and so did every job on gpu2201 on Dec 9.
+#SBATCH --exclude=gpu2601,gpu2201
 
 # Print Slurm job info
 echo "===== Slurm job info ====="
