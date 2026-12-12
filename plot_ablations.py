@@ -34,7 +34,9 @@ flags.DEFINE_string('out_dir', 'figures/ablations', 'Directory to write the figu
 flags.DEFINE_string('format', 'png', 'Figure file format (png, pdf, svg).')
 flags.DEFINE_string('metric', 'evaluation/episode.return', 'eval.csv column to plot.')
 
-# One row of panels per list: (env name in the run group, panel title). Shorter rows are centered.
+# One row of panels per list: (env name in the run group, panel title). Shorter rows are centered. For an
+# (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py,
+# the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)').
 ENV_ROWS = [
     [
         ('cube-double-play-task1', 'Cube Double ("Play" dataset) — Task 1'),

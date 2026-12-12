@@ -16,14 +16,17 @@ online, with utd_ratio updates per online step). Online data are collected and e
   half only from a fixed anchor with <pct>% of the offline dataset's episodes (ep) or transitions (tr)
   (--anchor_fraction, --anchor_unit).
 
-Each (configuration, arm) gets its own run group, <run_group_prefix>_<env>_<arm>, so that its seeds are grouped
-together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B.
+Each (configuration, arm) gets its own run group, <run_group_prefix>_<env>[_a<alpha>_g<discount>]_<arm>, so that its
+seeds are grouped together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B. An environment can appear in
+CONFIGS several times with different (alpha, discount). The _a<alpha>_g<discount> part is left out only for the
+environment's pair in UNSUFFIXED_HPARAMS (the runs from before several pairs per environment were allowed).
 
 Example:
     python submit_freeze_and_buffer_sweep.py --dry_run
 """
 
 import itertools
+import json
 import os
 import subprocess
 
@@ -63,12 +66,27 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 # (environment, alpha, discount). Environment-specific flags (e.g., q_agg, buffer_size) come from ENV_EXTRA_FLAGS in
 # utils/sweep_utils.py.
 CONFIGS = [
-    ('cube-double-play-singletask-task1-v0', '3000', '0.99'),
-    ('cube-double-play-singletask-task2-v0', '1000', '0.99'),
-    ('cube-triple-play-singletask-task1-v0', '300', '0.99'),
-    ('antmaze-large-navigate-singletask-task1-v0', '10', '0.99'),
-    ('antmaze-large-navigate-singletask-task2-v0', '100', '0.995'),
+    # ('cube-double-play-singletask-task1-v0', '3000', '0.99'),
+    # ('cube-double-play-singletask-task2-v0', '1000', '0.99'),
+    ('cube-double-play-singletask-task3-v0', '1000', '0.995'),
+    ('cube-double-play-singletask-task4-v0', '1000', '0.995'),
+    ('cube-double-play-singletask-task5-v0', '1000', '0.995'),
+    # ('cube-triple-play-singletask-task1-v0', '300', '0.99'),
+    # ('antmaze-large-navigate-singletask-task1-v0', '10', '0.99'),
+    # ('antmaze-large-navigate-singletask-task2-v0', '100', '0.995'),
 ]
+
+# Environment -> the (alpha, discount) whose run groups and script names have no _a<alpha>_g<discount> part. These are
+# the pairs that were run before an environment could appear in CONFIGS with several pairs, so that their existing runs
+# keep their names. Do not change these: a changed pair would be named like (and mixed up with) the existing runs.
+# Every other pair, including any pair of an environment not listed here, gets the _a<alpha>_g<discount> part.
+UNSUFFIXED_HPARAMS = {
+    'cube-double-play-singletask-task1-v0': ('3000', '0.99'),
+    'cube-double-play-singletask-task2-v0': ('1000', '0.99'),
+    'cube-triple-play-singletask-task1-v0': ('300', '0.99'),
+    'antmaze-large-navigate-singletask-task1-v0': ('10', '0.99'),
+    'antmaze-large-navigate-singletask-task2-v0': ('100', '0.995'),
+}
 
 # Trains all networks (actor, BC flow, critic, and dynamics model) only on online data during online fine-tuning.
 ONLINE_BUFFER_FLAGS = [
@@ -83,9 +101,9 @@ ARMS = {
     'combined': [],
     'combined_frz-bc': ['--agent.freeze_bc_online=True'],
     'combined_frz-dyn': ['--agent.freeze_dynamics_online=True'],
-    'combined_frz-bc-dyn': ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
+    # 'combined_frz-bc-dyn': ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
     'combined_frz-critic': ['--agent.freeze_critic_online=True'],
-    'combined_frz-actor': ['--agent.freeze_actor_online=True'],
+    # 'combined_frz-actor': ['--agent.freeze_actor_online=True'],
     # Default FQL behavior: no planner for data collection and evaluation (H=0, N=1). The dynamics model is still
     # trained, but it never affects the actions, and its loss does not change the FQL updates.
     'combined_no-plan': [],
@@ -94,34 +112,34 @@ ARMS = {
     'combined_no-rollout': [],
     'online': ONLINE_BUFFER_FLAGS,
     # Online data only for the networks that are not frozen during online fine-tuning.
-    'online_frz-bc': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True'],
-    'online_frz-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_dynamics_online=True'],
+    # 'online_frz-bc': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True'],
+    # 'online_frz-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_dynamics_online=True'],
     'online_frz-bc-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
-    **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
+    # **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
     # Actor and critic on online data only; BC flow and dynamics model on the combined buffer.
-    'mixed_online-ac': [
-        '--actor_finetuning_buffer=online',
-        '--critic_finetuning_buffer=online',
-        '--bc_finetuning_buffer=combined',
-        '--dynamics_finetuning_buffer=combined',
-    ],
+    # 'mixed_online-ac': [
+    #     '--actor_finetuning_buffer=online',
+    #     '--critic_finetuning_buffer=online',
+    #     '--bc_finetuning_buffer=combined',
+    #     '--dynamics_finetuning_buffer=combined',
+    # ],
     # Dynamics model on online data only; actor, BC flow, and critic on the combined buffer.
-    'mixed_online-dyn': ['--dynamics_finetuning_buffer=online'],
+    # 'mixed_online-dyn': ['--dynamics_finetuning_buffer=online'],
     # RLPD-style sampling: every batch (of all networks) is half offline dataset, half online data.
-    'balanced': ['--balanced_sampling=1'],
-    'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
+    # 'balanced': ['--balanced_sampling=1'],
+    # 'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
     # RLPD-style sampling whose offline half comes from a fixed anchor subset of the offline dataset (chosen with the
-    # seed): <pct>% of its episodes (ep) or transitions (tr). The names are short so that run groups (W&B tags) fit in
-    # 64 characters.
-    **{
-        f'balanced_anc-{unit[:2]}-{pct}pct': [
-            '--balanced_sampling=1',
-            f'--anchor_fraction={pct / 100}',
-            f'--anchor_unit={unit}',
-        ]
-        for unit in ['episodes', 'transitions']
-        for pct in [1, 3, 10, 30]
-    },
+    # seed): <pct>% of its episodes (ep) or transitions (tr). The names are short so that run groups fit in 64 characters
+    # and so are also added as W&B tags (setup_wandb leaves out longer tags).
+    # **{
+    #     f'balanced_anc-{unit[:2]}-{pct}pct': [
+    #         '--balanced_sampling=1',
+    #         f'--anchor_fraction={pct / 100}',
+    #         f'--anchor_unit={unit}',
+    #     ]
+    #     for unit in ['episodes', 'transitions']
+    #     for pct in [1, 3, 10, 30]
+    # },
 }
 # Arms with their own (planning horizon H, number of candidates N) instead of (--plan_horizon, --plan_samples). With
 # (0, 1), the arm acts with the one-step policy instead of the planner.
@@ -177,12 +195,36 @@ python main.py \\
 """
 
 
+def get_config_name(env_name, alpha, discount):
+    """Return the configuration's part of its run groups and script names: <env>[_a<alpha>_g<discount>]."""
+    env_tag = get_env_tag(env_name)
+    unsuffixed = UNSUFFIXED_HPARAMS.get(env_name)
+    if unsuffixed is not None and (float(alpha), float(discount)) == tuple(map(float, unsuffixed)):
+        return env_tag
+    return f'{env_tag}_a{alpha}_g{discount}'
+
+
+def check_run_hparams(run_dir, alpha, discount):
+    """Raise an error if the run in run_dir (from its flags.json) was trained with a different alpha or discount."""
+    flags_path = os.path.join(run_dir, 'flags.json')
+    if not os.path.exists(flags_path):
+        return
+    with open(flags_path, 'r') as f:
+        agent_config = json.load(f).get('agent', {})
+    run_hparams = (agent_config.get('alpha'), agent_config.get('discount'))
+    if run_hparams != (float(alpha), float(discount)):
+        raise ValueError(
+            f'{run_dir} has (alpha, discount) = {run_hparams}, but its run group is for ({alpha}, {discount}). '
+            'Check UNSUFFIXED_HPARAMS.'
+        )
+
+
 def main(_):
     assert FLAGS.online_steps > 0, 'The arms only differ in online fine-tuning (--online_steps must be positive).'
-    env_tags = [get_env_tag(env_name) for env_name, _, _ in CONFIGS]
-    assert len(set(env_tags)) == len(env_tags), f'Each environment must appear only once in CONFIGS: {env_tags}'
     for _, alpha, discount in CONFIGS:
         float(alpha), float(discount)  # Check that the hyperparameters are numbers.
+    config_names = [get_config_name(*config) for config in CONFIGS]
+    assert len(set(config_names)) == len(config_names), f'A configuration appears more than once: {config_names}'
     for arm_name, arm_flags in ARMS.items():
         for flag in arm_flags:
             if flag.startswith('--warmup_steps='):
@@ -199,9 +241,9 @@ def main(_):
     jobs = list(itertools.product(CONFIGS, ARMS.items(), FLAGS.seeds))
     num_skipped = 0
     for (env_name, alpha, discount), (arm_name, arm_flags), seed in jobs:
-        env_tag = get_env_tag(env_name)
-        run_group = f'{FLAGS.run_group_prefix}_{env_tag}_{arm_name}'
-        script_name = f'train_{agent_name}_{env_tag}_{arm_name}_sd{seed}.sh'
+        config_name = get_config_name(env_name, alpha, discount)
+        run_group = f'{FLAGS.run_group_prefix}_{config_name}_{arm_name}'
+        script_name = f'train_{agent_name}_{config_name}_{arm_name}_sd{seed}.sh'
         script_path = os.path.join(script_dir, script_name)
 
         # Skip jobs that already completed or are pending or running (unless --force).
@@ -209,6 +251,7 @@ def main(_):
             run_group_dir = os.path.join(REPO_DIR, 'exp', 'fql', 'sweeps', FLAGS.sweep_name, run_group)
             completed_run = find_completed_run(run_group_dir, seed)
             if completed_run is not None:
+                check_run_hparams(completed_run, alpha, discount)
                 print(f'[skip: completed] {script_name} ({completed_run})')
                 num_skipped += 1
                 continue
