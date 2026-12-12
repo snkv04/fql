@@ -36,7 +36,8 @@ flags.DEFINE_string('metric', 'evaluation/episode.return', 'eval.csv column to p
 
 # One row of panels per list: (env name in the run group, panel title). Shorter rows are centered. For an
 # (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py,
-# the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)').
+# the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
+# than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
 ENV_ROWS = [
     [
         ('cube-double-play-task1', 'Cube Double ("Play" dataset) — Task 1'),
