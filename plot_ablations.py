@@ -32,7 +32,7 @@ flags.DEFINE_string(
 )
 flags.DEFINE_string('run_group_prefix', 'freeze-buffer', 'Prefix of the run group folders.')
 flags.DEFINE_string('out_dir', 'figures/ablations', 'Directory to write the figures to (outside --sweep_dir).')
-flags.DEFINE_string('format', 'png', 'Figure file format (png, pdf, svg).')
+flags.DEFINE_string('format', 'pdf', 'Figure file format (png, pdf, svg).')
 
 # Metrics plotted for every row of environments, top to bottom: (eval.csv column, y axis label).
 METRICS = [
@@ -45,11 +45,11 @@ METRICS = [
 # the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
 # than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
 ENV_ROWS = [
-    [
-        ('cube-double-play-task1', 'Cube Double ("Play" dataset) — Task 1'),
-        ('cube-double-play-task2', 'Cube Double ("Play" dataset) — Task 2'),
-        ('cube-triple-play-task1', 'Cube Triple ("Play" dataset) — Task 1'),
-    ],
+    # [
+    #     ('cube-double-play-task1', 'Cube Double ("Play" dataset) — Task 1'),
+    #     ('cube-double-play-task2', 'Cube Double ("Play" dataset) — Task 2'),
+    #     ('cube-triple-play-task1', 'Cube Triple ("Play" dataset) — Task 1'),
+    # ],
     [
         ('antmaze-large-navigate-task1', 'Antmaze Large ("Navigate" dataset) — Task 1'),
         ('antmaze-large-navigate-task2', 'Antmaze Large ("Navigate" dataset) — Task 2'),
