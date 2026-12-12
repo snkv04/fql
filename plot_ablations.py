@@ -1,8 +1,9 @@
-"""Plot evaluation episode return over training for the freeze-and-buffer sweep ablations.
+"""Plot evaluation success rate and episode return over training for the freeze-and-buffer sweep ablations.
 
-Makes three figures, one per ablation group. Each figure has one panel per environment (side by side), with
-training steps on the x axis, evaluation episode return on the y axis, and one curve per sweep arm. If an arm has
-several seeds, the curve is their mean and the shaded band spans their min and max.
+Makes three figures, one per ablation group. Each row of environments in ENV_ROWS becomes two rows of panels: success
+rate above and episode return below, one panel per environment (side by side), with training steps on the x axis and
+one curve per sweep arm. If an arm has several seeds, the curve is their mean and the shaded band spans their min and
+max.
 
 Read-only on the experiment data: it only opens eval.csv and flags.json files for reading, and writes figures to
 --out_dir only (which must be outside --sweep_dir).
@@ -32,7 +33,12 @@ flags.DEFINE_string(
 flags.DEFINE_string('run_group_prefix', 'freeze-buffer', 'Prefix of the run group folders.')
 flags.DEFINE_string('out_dir', 'figures/ablations', 'Directory to write the figures to (outside --sweep_dir).')
 flags.DEFINE_string('format', 'png', 'Figure file format (png, pdf, svg).')
-flags.DEFINE_string('metric', 'evaluation/episode.return', 'eval.csv column to plot.')
+
+# Metrics plotted for every row of environments, top to bottom: (eval.csv column, y axis label).
+METRICS = [
+    ('evaluation/success', 'Evaluation success rate'),
+    ('evaluation/episode.return', 'Evaluation episode return'),
+]
 
 # One row of panels per list: (env name in the run group, panel title). Shorter rows are centered. For an
 # (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py,
@@ -91,8 +97,8 @@ plt.rcParams.update(
 )
 
 
-def load_arm(env, arm):
-    """Return (steps, returns per seed with shape (num_seeds, num_steps), offline_steps) for one run group.
+def load_arm(env, arm, metric):
+    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps) for one run group.
 
     Runs without an eval.csv (crashed or requeued jobs) are skipped. Seeds are aligned on the steps they share.
     """
@@ -101,10 +107,10 @@ def load_arm(env, arm):
     offline_steps = None
     for eval_path in sorted(glob.glob(os.path.join(group_dir, '*', 'eval.csv'))):
         with open(eval_path, 'r', newline='') as f:
-            rows = [r for r in csv.DictReader(f) if r.get(FLAGS.metric) not in (None, '')]
+            rows = [r for r in csv.DictReader(f) if r.get(metric) not in (None, '')]
         if not rows:
             continue
-        curves.append({int(float(r['step'])): float(r[FLAGS.metric]) for r in rows})
+        curves.append({int(float(r['step'])): float(r[metric]) for r in rows})
         flags_path = os.path.join(os.path.dirname(eval_path), 'flags.json')
         if offline_steps is None and os.path.exists(flags_path):
             with open(flags_path, 'r') as f:
@@ -118,39 +124,51 @@ def load_arm(env, arm):
 
 def plot_figure(name, curves):
     # Each panel spans 2 columns of a grid that is 2x the widest row, so a shorter row can be centered.
+    # Each row of ENV_ROWS becomes len(METRICS) rows of panels (success rate above, episode return below). The
+    # environment title goes on the top panel of each environment, and the x axis label and phase names on the bottom one.
     num_cols = max(len(row) for row in ENV_ROWS)
-    fig = plt.figure(figsize=(5.2 * num_cols, 4.4 * len(ENV_ROWS)), constrained_layout=True)
-    grid = fig.add_gridspec(len(ENV_ROWS), 2 * num_cols)
+    num_rows = len(ENV_ROWS) * len(METRICS)
+    fig = plt.figure(figsize=(5.2 * num_cols, 3.9 * num_rows), constrained_layout=True)
+    grid = fig.add_gridspec(num_rows, 2 * num_cols)
     panels = []
     for r, row in enumerate(ENV_ROWS):
         offset = num_cols - len(row)
-        for c, env_and_title in enumerate(row):
-            ax = fig.add_subplot(grid[r, offset + 2 * c : offset + 2 * c + 2])
-            if c == 0:
-                ax.set_ylabel('Evaluation episode return', fontweight='bold')
-            panels.append((ax, env_and_title))
+        for m, (metric, ylabel) in enumerate(METRICS):
+            for c, env_and_title in enumerate(row):
+                ax = fig.add_subplot(grid[r * len(METRICS) + m, offset + 2 * c : offset + 2 * c + 2])
+                if c == 0:
+                    ax.set_ylabel(ylabel, fontweight='bold')
+                panels.append((ax, env_and_title, metric, m == 0, m == len(METRICS) - 1))
     handles = {}
-    for ax, (env, title) in panels:
+    for ax, (env, title), metric, is_top, is_bottom in panels:
         offline_steps = None
         last_step = None
         for i, (label, arm) in enumerate(curves):
-            steps, returns, arm_offline_steps = load_arm(env, arm)
+            steps, values, arm_offline_steps = load_arm(env, arm, metric)
             if steps is None:
-                print(f'  [missing] {env} / {arm}: no eval.csv found')
+                print(f'  [missing] {env} / {arm} / {metric}: no eval.csv found')
                 continue
             offline_steps = offline_steps or arm_offline_steps
             last_step = max(last_step or 0, steps[-1])
             color = COLORS[i]
-            if len(returns) > 1:
-                ax.fill_between(steps, returns.min(0), returns.max(0), color=color, alpha=0.15, linewidth=0)
-            (line,) = ax.plot(steps, returns.mean(0), color=color, linewidth=2.75, label=label)
+            if len(values) > 1:
+                ax.fill_between(steps, values.min(0), values.max(0), color=color, alpha=0.15, linewidth=0)
+            (line,) = ax.plot(steps, values.mean(0), color=color, linewidth=2.75, label=label)
             handles[label] = line
-            print(f'  {env} / {arm}: {len(returns)} seed(s), {len(steps)} evals, final {returns.mean(0)[-1]:.3f}')
-        ax.set_title(title, fontsize=11, pad=12)
-        ax.set_xlabel('Training steps', labelpad=20, fontweight='bold')
+            print(
+                f'  {env} / {arm} / {metric}: {len(values)} seed(s), {len(steps)} evals, '
+                f'final {values.mean(0)[-1]:.3f}'
+            )
+        if is_top:
+            ax.set_title(title, fontsize=11, pad=12)
+        if metric == 'evaluation/success':
+            ax.set_ylim(-0.03, 1.03)
+        if is_bottom:
+            ax.set_xlabel('Training steps', labelpad=20, fontweight='bold')
         ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f'{x / 1e6:g}M'))
         if offline_steps:
             ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
+        if offline_steps and is_bottom:
             # Phase names below the tick labels, centered on each phase (1/4 and 3/4 of the way for 1M + 1M steps).
             for x, phase in ((offline_steps / 2, 'Offline'), ((offline_steps + last_step) / 2, 'Online')):
                 ax.annotate(
