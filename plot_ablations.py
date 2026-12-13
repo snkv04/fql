@@ -36,8 +36,8 @@ flags.DEFINE_string('format', 'pdf', 'Figure file format (png, pdf, svg).')
 
 # Metrics plotted for every row of environments, top to bottom: (eval.csv column, y axis label).
 METRICS = [
-    ('evaluation/success', 'Evaluation success rate'),
-    ('evaluation/episode.return', 'Evaluation episode return'),
+    ('evaluation/success', 'Success rate'),
+    ('evaluation/episode.return', 'Episode return'),
 ]
 
 # One row of panels per list: (env name in the run group, panel title). Shorter rows are centered. For an
@@ -51,8 +51,10 @@ ENV_ROWS = [
     #     ('cube-triple-play-task1', 'Cube Triple ("Play" dataset) — Task 1'),
     # ],
     [
-        ('antmaze-large-navigate-task1', 'Antmaze Large ("Navigate" dataset) — Task 1'),
-        ('antmaze-large-navigate-task2', 'Antmaze Large ("Navigate" dataset) — Task 2'),
+        ('cube-double-play-task4_a1000_g0.995', 'cube-double-play-task4'),
+        ('cube-double-play-task5_a1000_g0.995', 'cube-double-play-task5'),
+        ('antmaze-large-navigate-task1', 'antmaze-large-navigate-task1'),
+        ('antmaze-large-navigate-task2', 'antmaze-large-navigate-task2'),
     ],
 ]
 
@@ -93,6 +95,12 @@ plt.rcParams.update(
         'xtick.labelcolor': 'black',
         'ytick.labelcolor': 'black',
         'legend.labelcolor': 'black',
+        # Base size for ticks, axis labels, and the legend (matplotlib's default is 10).
+        # Panel titles stay monospace.
+        'font.family': 'Montserrat',
+        'font.size': 19,
+        'axes.labelsize': 25,
+        'legend.fontsize': 25,
     }
 )
 
@@ -125,10 +133,10 @@ def load_arm(env, arm, metric):
 def plot_figure(name, curves):
     # Each panel spans 2 columns of a grid that is 2x the widest row, so a shorter row can be centered.
     # Each row of ENV_ROWS becomes len(METRICS) rows of panels (success rate above, episode return below). The
-    # environment title goes on the top panel of each environment, and the x axis label and phase names on the bottom one.
+    # environment title goes on the top panel of each environment, and the x axis label on the bottom one.
     num_cols = max(len(row) for row in ENV_ROWS)
     num_rows = len(ENV_ROWS) * len(METRICS)
-    fig = plt.figure(figsize=(5.2 * num_cols, 3.9 * num_rows), constrained_layout=True)
+    fig = plt.figure(figsize=(5.9 * num_cols, 4.6 * num_rows), constrained_layout=True)
     grid = fig.add_gridspec(num_rows, 2 * num_cols)
     panels = []
     for r, row in enumerate(ENV_ROWS):
@@ -137,19 +145,17 @@ def plot_figure(name, curves):
             for c, env_and_title in enumerate(row):
                 ax = fig.add_subplot(grid[r * len(METRICS) + m, offset + 2 * c : offset + 2 * c + 2])
                 if c == 0:
-                    ax.set_ylabel(ylabel, fontweight='bold')
+                    ax.set_ylabel(ylabel, labelpad=10)
                 panels.append((ax, env_and_title, metric, m == 0, m == len(METRICS) - 1))
     handles = {}
     for ax, (env, title), metric, is_top, is_bottom in panels:
         offline_steps = None
-        last_step = None
         for i, (label, arm) in enumerate(curves):
             steps, values, arm_offline_steps = load_arm(env, arm, metric)
             if steps is None:
                 print(f'  [missing] {env} / {arm} / {metric}: no eval.csv found')
                 continue
             offline_steps = offline_steps or arm_offline_steps
-            last_step = max(last_step or 0, steps[-1])
             color = COLORS[i]
             if len(values) > 1:
                 ax.fill_between(steps, values.min(0), values.max(0), color=color, alpha=0.15, linewidth=0)
@@ -160,27 +166,15 @@ def plot_figure(name, curves):
                 f'final {values.mean(0)[-1]:.3f}'
             )
         if is_top:
-            ax.set_title(title, fontsize=11, pad=12)
+            ax.set_title(title, fontsize=19.5, pad=12, family='monospace')
         if metric == 'evaluation/success':
             ax.set_ylim(-0.03, 1.03)
         if is_bottom:
-            ax.set_xlabel('Training steps', labelpad=20, fontweight='bold')
-        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f'{x / 1e6:g}M'))
+            ax.set_xlabel('Steps')
+        ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(500_000))
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f'{x / 1e6:g}M' if x else '0'))
         if offline_steps:
             ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
-        if offline_steps and is_bottom:
-            # Phase names below the tick labels, centered on each phase (1/4 and 3/4 of the way for 1M + 1M steps).
-            for x, phase in ((offline_steps / 2, 'Offline'), ((offline_steps + last_step) / 2, 'Online')):
-                ax.annotate(
-                    phase,
-                    xy=(x, 0),
-                    xycoords=ax.get_xaxis_transform(),
-                    xytext=(0, -22),
-                    textcoords='offset points',
-                    ha='center',
-                    va='top',
-                    fontsize=10,
-                )
         for side in ('top', 'right'):
             ax.spines[side].set_visible(False)
     labels = [label for label, _ in curves if label in handles]
@@ -190,6 +184,8 @@ def plot_figure(name, curves):
         loc='outside lower center',
         ncol=len(labels),
         frameon=False,
+        prop={'weight': 'bold'},
+        columnspacing=1.2,
     )
     out_path = os.path.join(FLAGS.out_dir, f'{name}.{FLAGS.format}')
     fig.savefig(out_path, dpi=200)
