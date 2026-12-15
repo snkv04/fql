@@ -3,10 +3,14 @@
 One script is written to slurm_scripts/generated/<sweep_name>/ for each (environment, alpha, discount, seed) in
 the cartesian product. Each (environment, alpha, discount) gets its own run group,
 <run_group_prefix>_<env>_a<alpha>_g<discount>, so that its seeds are grouped together on disk
-(exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B.
+(exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B. For agents other than DEFAULT_AGENT_NAME, the run group also
+includes the agent name: <run_group_prefix>_<agent>_<env>_a<alpha>_g<discount>.
 
-Example:
+Examples:
     python submit_train_sweep.py --dry_run
+    # IQL (AWR inverse temperature alpha), tuned on the default task of each environment as in the FQL paper.
+    python submit_train_sweep.py --agent=agents/iql.py --alphas=0.3,1,3,10 --discounts=0.99 \\
+        --envs=cube-double-play-singletask-v0,antmaze-large-navigate-singletask-v0 --dry_run
 """
 
 import itertools
@@ -65,6 +69,9 @@ flags.DEFINE_bool(
 )
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Agent whose run groups have no agent name in them, so that the existing runs keep their names. Do not change this.
+DEFAULT_AGENT_NAME = 'fql_plan'
 
 SCRIPT_TEMPLATE = """#!/bin/bash
 
@@ -128,8 +135,9 @@ def main(_):
     num_skipped = 0
     for env_name, alpha, discount, seed in jobs:
         env_tag = get_env_tag(env_name)
-        extra_flags = get_env_extra_flags(env_name) + FLAGS.extra_flags.split()
-        run_group = f'{FLAGS.run_group_prefix}_{env_tag}_a{alpha}_g{discount}'
+        extra_flags = get_env_extra_flags(env_name, agent_name) + FLAGS.extra_flags.split()
+        agent_tag = '' if agent_name == DEFAULT_AGENT_NAME else f'_{agent_name}'
+        run_group = f'{FLAGS.run_group_prefix}{agent_tag}_{env_tag}_a{alpha}_g{discount}'
         script_name = f'train_{agent_name}_{env_tag}_a{alpha}_g{discount}_sd{seed}.sh'
         script_path = os.path.join(script_dir, script_name)
 

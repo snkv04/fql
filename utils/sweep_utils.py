@@ -5,24 +5,48 @@ import getpass
 import os
 import subprocess
 
-# Environment-specific flags passed to main.py, as {environment name pattern: flags}.
+# Environment-specific flags passed to main.py for every agent, as {environment name pattern: flags}.
 # Patterns use shell-style wildcards (fnmatch), and the flags of every matching pattern are used.
 ENV_EXTRA_FLAGS = {
-    # Clipped double Q-learning, as in FQL's settings for antmaze-{large, giant}.
-    'antmaze-large-*': ['--agent.q_agg=min'],
-    'antmaze-giant-*': ['--agent.q_agg=min'],
     # cube-triple's dataset has 3M transitions. With the default buffer size (2M), the combined buffer would only have
     # room for the dataset, and online transitions would overwrite the offline data.
     'cube-triple-*': ['--buffer_size=4000000'],
 }
 
+# Agent- and environment-specific flags passed to main.py, as {agent name: {environment name pattern: flags}}. They come
+# after the flags of ENV_EXTRA_FLAGS. Agent flags (--agent.*) must exist in the agent's config, or main.py fails.
+AGENT_ENV_EXTRA_FLAGS = {
+    # Clipped double Q-learning, as in FQL's settings for antmaze-{large, giant}. (IQL always takes the min of its two
+    # Q functions and has no q_agg.)
+    'fql': {
+        'antmaze-large-*': ['--agent.q_agg=min'],
+        'antmaze-giant-*': ['--agent.q_agg=min'],
+    },
+    'fql_plan': {
+        'antmaze-large-*': ['--agent.q_agg=min'],
+        'antmaze-giant-*': ['--agent.q_agg=min'],
+    },
+    # Smaller networks on state-based OGBench manipulation tasks, as in FQL's IQL baseline (IQL overfits there with the
+    # default [512, 512, 512, 512]). The patterns do not match the pixel-based visual-* tasks. The values are quoted,
+    # since the flags are written into bash scripts.
+    'iql': {
+        pattern: [
+            "--agent.actor_hidden_dims='(256, 256, 256, 256)'",
+            "--agent.value_hidden_dims='(256, 256, 256, 256)'",
+        ]
+        for pattern in ['cube-*', 'scene-*', 'puzzle-*']
+    },
+}
 
-def get_env_extra_flags(env_name):
-    """Return the environment-specific flags (from ENV_EXTRA_FLAGS) of the environment."""
+
+def get_env_extra_flags(env_name, agent_name):
+    """Return the environment-specific flags of the environment for the agent (from ENV_EXTRA_FLAGS and
+    AGENT_ENV_EXTRA_FLAGS)."""
     env_flags = []
-    for pattern, pattern_flags in ENV_EXTRA_FLAGS.items():
-        if fnmatch.fnmatch(env_name, pattern):
-            env_flags += pattern_flags
+    for extra_flags in [ENV_EXTRA_FLAGS, AGENT_ENV_EXTRA_FLAGS.get(agent_name, {})]:
+        for pattern, pattern_flags in extra_flags.items():
+            if fnmatch.fnmatch(env_name, pattern):
+                env_flags += pattern_flags
     return env_flags
 
 
