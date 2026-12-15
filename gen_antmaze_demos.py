@@ -8,7 +8,7 @@ The expert checkpoint comes from https://rail.eecs.berkeley.edu/datasets/ogbench
 (extract so that `<expert_dir>/params_400000.pkl` exists).
 
 Usage:
-    MUJOCO_GL=egl python gen_antmaze_demos.py --mazes medium,large --out_dir exp/demos
+    MUJOCO_GL=egl python gen_antmaze_demos.py --mazes medium,large,giant --out_dir exp/demos
 """
 
 import argparse
@@ -89,7 +89,7 @@ def run_task(env_name, task_id, actor, seed, render):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mazes', default='medium,large')
+    parser.add_argument('--mazes', default='medium,large,giant')
     parser.add_argument('--tasks', default='1,2,3,4,5')
     parser.add_argument('--expert_dir', default='exp/ogbench_experts/experts/ant')
     parser.add_argument('--out_dir', default='exp/demos')
@@ -128,8 +128,13 @@ def main():
             if frames:
                 imageio.mimsave(os.path.join(out, f'task{task_id}.mp4'), frames, fps=30)
 
+    # Merge into the existing summary, so that generating some mazes keeps the entries of the others.
     os.makedirs(args.out_dir, exist_ok=True)
-    with open(os.path.join(args.out_dir, 'antmaze_summary.json'), 'w') as f:
+    summary_path = os.path.join(args.out_dir, 'antmaze_summary.json')
+    if os.path.exists(summary_path):
+        with open(summary_path) as f:
+            summary = {**json.load(f), **summary}
+    with open(summary_path, 'w') as f:
         json.dump(summary, f, indent=2)
 
 
