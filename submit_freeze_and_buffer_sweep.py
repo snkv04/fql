@@ -9,7 +9,8 @@ online steps, with utd_ratio updates per online step). Online data are collected
   instead of the planner, and combined_no-rollout picks the best of 32 one-step-policy actions by Q (H=0, N=32).
 - online / online_wu*: all networks (including the dynamics model) are trained only on online data, optionally after a
   warm start (--warmup_steps) that only collects data. The warm start counts toward the online steps. online_frz-*
-  instead freeze some networks (--agent.freeze_*_online) and train the others only on online data.
+  instead freeze some networks (--agent.freeze_*_online) and train the others only on online data, and
+  online_no-plan and online_no-rollout act like combined_no-plan and combined_no-rollout.
 - mixed_*: some networks are trained only on online data and the others on the combined buffer.
 - balanced*: RLPD-style sampling (--balanced_sampling); every batch of all networks is half offline dataset, half
   online data. balanced_utd4 also uses 4 updates per online step. balanced_anc-<ep|tr>-<pct>pct samples the offline
@@ -72,16 +73,19 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 # Environment-specific flags (e.g., q_agg) come from ENV_EXTRA_FLAGS in utils/sweep_utils.py, except --buffer_size,
 # which this script sets from DATASET_SIZES and the online steps.
 CONFIGS = [
-    # ('cube-double-play-singletask-task1-v0', '3000', '0.99'),
-    # ('cube-double-play-singletask-task2-v0', '1000', '0.99'),
+    ('cube-double-play-singletask-task1-v0', '1000', '0.995'),
+    ('cube-double-play-singletask-task2-v0', '1000', '0.995'),
     ('cube-double-play-singletask-task3-v0', '1000', '0.995'),
     ('cube-double-play-singletask-task4-v0', '1000', '0.995'),
     ('cube-double-play-singletask-task5-v0', '1000', '0.995'),
     # ('cube-triple-play-singletask-task1-v0', '300', '0.99'),
-    ('cube-triple-play-singletask-task2-v0', '300', '0.99'),
-    ('cube-triple-play-singletask-task3-v0', '300', '0.99'),
-    # ('antmaze-large-navigate-singletask-task1-v0', '10', '0.99'),
-    # ('antmaze-large-navigate-singletask-task2-v0', '100', '0.995'),
+    # ('cube-triple-play-singletask-task2-v0', '300', '0.99'),
+    # ('cube-triple-play-singletask-task3-v0', '300', '0.99'),
+    ('antmaze-large-navigate-singletask-task1-v0', '10', '0.995'),
+    ('antmaze-large-navigate-singletask-task2-v0', '10', '0.995'),
+    ('antmaze-large-navigate-singletask-task3-v0', '10', '0.995'),
+    ('antmaze-large-navigate-singletask-task4-v0', '10', '0.995'),
+    ('antmaze-large-navigate-singletask-task5-v0', '10', '0.995'),
 ]
 
 # Environment -> the (alpha, discount) whose run groups and script names have no _a<alpha>_g<discount> part. These are
@@ -135,9 +139,9 @@ ARMS = {
     'combined': [],
     'combined_frz-bc': ['--agent.freeze_bc_online=True'],
     'combined_frz-dyn': ['--agent.freeze_dynamics_online=True'],
-    # 'combined_frz-bc-dyn': ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
+    'combined_frz-bc-dyn': ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
     'combined_frz-critic': ['--agent.freeze_critic_online=True'],
-    # 'combined_frz-actor': ['--agent.freeze_actor_online=True'],
+    'combined_frz-actor': ['--agent.freeze_actor_online=True'],
     # Default FQL behavior: no planner for data collection and evaluation (H=0, N=1). The dynamics model is still
     # trained, but it never affects the actions, and its loss does not change the FQL updates.
     'combined_no-plan': [],
@@ -146,9 +150,14 @@ ARMS = {
     'combined_no-rollout': [],
     'online': ONLINE_BUFFER_FLAGS,
     # Online data only for the networks that are not frozen during online fine-tuning.
-    # 'online_frz-bc': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True'],
-    # 'online_frz-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_dynamics_online=True'],
+    'online_frz-bc': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True'],
+    'online_frz-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_dynamics_online=True'],
     'online_frz-bc-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
+    'online_frz-critic': ONLINE_BUFFER_FLAGS + ['--agent.freeze_critic_online=True'],
+    'online_frz-actor': ONLINE_BUFFER_FLAGS + ['--agent.freeze_actor_online=True'],
+    # Like combined_no-plan and combined_no-rollout (see ARM_PLAN_SETTINGS), with online data only.
+    'online_no-plan': ONLINE_BUFFER_FLAGS,
+    'online_no-rollout': ONLINE_BUFFER_FLAGS,
     # **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
     # Actor and critic on online data only; BC flow and dynamics model on the combined buffer.
     # 'mixed_online-ac': [
@@ -177,7 +186,12 @@ ARMS = {
 }
 # Arms with their own (planning horizon H, number of candidates N) instead of (--plan_horizon, --plan_samples). With
 # (0, 1), the arm acts with the one-step policy instead of the planner.
-ARM_PLAN_SETTINGS = {'combined_no-plan': (0, 1), 'combined_no-rollout': (0, 32)}
+ARM_PLAN_SETTINGS = {
+    'combined_no-plan': (0, 1),
+    'combined_no-rollout': (0, 32),
+    'online_no-plan': (0, 1),
+    'online_no-rollout': (0, 32),
+}
 
 SCRIPT_TEMPLATE = """#!/bin/bash
 
@@ -356,7 +370,9 @@ def main(_):
         arm_flags = [flag for flag in arm_flags if not flag.startswith('--utd_ratio=')]
         # This script sets --buffer_size itself (from DATASET_SIZES), instead of ENV_EXTRA_FLAGS. --extra_flags come
         # last, so they can still override it.
-        env_flags = [flag for flag in get_env_extra_flags(env_name) if not flag.startswith('--buffer_size=')]
+        env_flags = [
+            flag for flag in get_env_extra_flags(env_name, agent_name) if not flag.startswith('--buffer_size=')
+        ]
         buffer_size = get_buffer_size(env_name, online_steps)
         buffer_flags = [f'--buffer_size={buffer_size}'] if buffer_size > DEFAULT_BUFFER_SIZE else []
         extra_flags = arm_flags + env_flags + buffer_flags + FLAGS.extra_flags.split()
