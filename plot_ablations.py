@@ -1,6 +1,9 @@
 """Plot evaluation success rate and episode return over training for the freeze-and-buffer sweep ablations.
 
-Makes three figures, one per ablation group. Each row of environments in ENV_ROWS becomes two rows of panels: success
+Makes four figures: the planning ablation (default planner vs. no planning vs. no rollouts) and the freezing
+ablation (default planner vs. each frozen subset of networks), each with the combined fine-tuning buffer (offline
+dataset + online data) and with online data only. The online-only figures also show the combined buffer's default
+planner as a grey dashed reference curve. Each row of environments in ENV_ROWS becomes two rows of panels: success
 rate above and episode return below, one panel per environment (side by side), with training steps on the x axis and
 one curve per sweep arm. If an arm has several seeds, the curve is their mean and the shaded band spans their min and
 max.
@@ -45,46 +48,42 @@ METRICS = [
 # the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
 # than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
 ENV_ROWS = [
-    [
-        ('cube-double-play-task1', 'cube-double-play-task1'),
-        ('cube-double-play-task2', 'cube-double-play-task2'),
-        ('cube-double-play-task3_a1000_g0.995', 'cube-double-play-task3'),
-        ('cube-double-play-task4_a1000_g0.995', 'cube-double-play-task4'),
-        ('cube-double-play-task5_a1000_g0.995', 'cube-double-play-task5'),
-        ('cube-triple-play-task1', 'cube-triple-play-task1'),
-        ('antmaze-large-navigate-task1', 'antmaze-large-navigate-task1'),
-        ('antmaze-large-navigate-task2', 'antmaze-large-navigate-task2'),
-        ('antmaze-large-navigate-task4_a100_g0.995', 'antmaze-large-navigate-task4'),
-        ('antmaze-large-navigate-task5_a100_g0.995', 'antmaze-large-navigate-task5'),
-    ],
+    [(f'cube-double-play-task{t}_a1000_g0.995', f'cube-double-play-task{t}') for t in range(1, 6)],
+    [(f'antmaze-large-navigate-task{t}_a10_g0.995', f'antmaze-large-navigate-task{t}') for t in range(1, 6)],
 ]
 
-# Curve label -> sweep arm. Colors follow list order, so the default planner (listed first) is always the same color.
-DEFAULT = ('Default planner (H=10, N=32)', 'combined')
-FIGURES = {
+# Fixed categorical order (validated palette): slot 1 is always the default planner.
+COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17']
+
+# Curves of each ablation: (label, arm suffix after the buffer name). Colors follow list order, so a condition has the
+# same color in the combined and online-only figures, and the default planner (listed first) is always slot 1.
+ABLATIONS = {
     'planning': [
-        DEFAULT,
-        ('No planning (H=0, N=1)', 'combined_no-plan'),
-        ('No rollouts (H=0, N=32)', 'combined_no-rollout'),
+        ('Default planner (H=10, N=32)', ''),
+        ('No planning (H=0, N=1)', '_no-plan'),
+        ('No rollouts (H=0, N=32)', '_no-rollout'),
     ],
     'freezing': [
-        ('Nothing frozen', 'combined'),
-        ('Frozen BC prior', 'combined_frz-bc'),
-        ('Frozen actor', 'combined_frz-actor'),
-        ('Frozen critic', 'combined_frz-critic'),
-        ('Frozen dynamics', 'combined_frz-dyn'),
-    ],
-    'buffer': [
-        ('Offline + online data', 'combined'),
-        ('Online data only', 'online'),
-        ('Online data only, BC + dynamics frozen', 'online_frz-bc-dyn'),
-        ('Online data only, BC frozen', 'online_frz-bc'),
-        ('Online data only, dynamics frozen', 'online_frz-dyn'),
+        ('Nothing frozen', ''),
+        ('Frozen BC prior', '_frz-bc'),
+        ('Frozen actor', '_frz-actor'),
+        ('Frozen critic', '_frz-critic'),
+        ('Frozen dynamics', '_frz-dyn'),
+        ('Frozen BC prior + dynamics', '_frz-bc-dyn'),
     ],
 }
+# Reference curve of the online-only figures: the combined buffer's default planner (grey and dashed, without a band).
+REFERENCE = ('Default planner, offline + online data', 'combined', dict(color='#666666', linestyle=(0, (6, 3))))
 
-# Fixed categorical order (validated palette): slot 1 is always the default planner.
-COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac']
+# Figure name -> curves: (label, sweep arm, plot style).
+FIGURES = {
+    f'{buffer}_{ablation}': [
+        (label, f'{buffer}{suffix}', dict(color=COLORS[i], linestyle='-')) for i, (label, suffix) in enumerate(curves)
+    ]
+    + ([REFERENCE] if buffer == 'online' else [])
+    for buffer in ['combined', 'online']
+    for ablation, curves in ABLATIONS.items()
+}
 
 # All text, axis lines, ticks, and the offline/online divider in black.
 plt.rcParams.update(
@@ -153,16 +152,18 @@ def plot_figure(name, curves):
     handles = {}
     for ax, (env, title), metric, is_top, is_bottom in panels:
         offline_steps = None
-        for i, (label, arm) in enumerate(curves):
+        for label, arm, style in curves:
             steps, values, arm_offline_steps = load_arm(env, arm, metric)
             if steps is None:
                 print(f'  [missing] {env} / {arm} / {metric}: no eval.csv found')
                 continue
             offline_steps = offline_steps or arm_offline_steps
-            color = COLORS[i]
-            if len(values) > 1:
-                ax.fill_between(steps, values.min(0), values.max(0), color=color, alpha=0.15, linewidth=0)
-            (line,) = ax.plot(steps, values.mean(0), color=color, linewidth=2.75, label=label)
+            is_reference = (label, arm, style) == REFERENCE
+            if len(values) > 1 and not is_reference:
+                ax.fill_between(steps, values.min(0), values.max(0), color=style['color'], alpha=0.15, linewidth=0)
+            # The reference curve is thinner and drawn below the others.
+            line_kwargs = dict(linewidth=2.25, zorder=1.9) if is_reference else dict(linewidth=2.75, zorder=2)
+            (line,) = ax.plot(steps, values.mean(0), label=label, **line_kwargs, **style)
             handles[label] = line
             print(
                 f'  {env} / {arm} / {metric}: {len(values)} seed(s), {len(steps)} evals, '
@@ -180,12 +181,12 @@ def plot_figure(name, curves):
             ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
         for side in ('top', 'right'):
             ax.spines[side].set_visible(False)
-    labels = [label for label, _ in curves if label in handles]
+    labels = [label for label, _, _ in curves if label in handles]
     fig.legend(
         [handles[l] for l in labels],
         labels,
         loc='outside lower center',
-        # One row if the labels are short enough to fit (the freezing figure's five do), otherwise two rows.
+        # One row if the labels are short enough to fit, otherwise two rows.
         ncol=len(labels) if sum(len(l) for l in labels) <= 90 else (len(labels) + 1) // 2,
         frameon=False,
         prop={'weight': 'bold'},
