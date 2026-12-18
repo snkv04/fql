@@ -1,0 +1,4 @@
+# Slurm nodes that the submission scripts (submit_*.py) never use: one node per line, with the reason after a '#'.
+# Read by get_excluded_nodes in utils/sweep_utils.py.
+gpu2601  # Every job has failed immediately (exit code 0:53, no logs).
+gpu2201  # Every job failed on Dec 9, and on Dec 17 a job ran about 4x slower than on the other nodes.

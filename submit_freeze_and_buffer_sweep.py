@@ -38,7 +38,13 @@ import subprocess
 
 from absl import app, flags, logging
 
-from utils.sweep_utils import find_completed_run, get_env_extra_flags, get_env_tag, get_queued_job_names
+from utils.sweep_utils import (
+    find_completed_run,
+    get_env_extra_flags,
+    get_env_tag,
+    get_exclude_directive,
+    get_queued_job_names,
+)
 
 FLAGS = flags.FLAGS
 
@@ -203,8 +209,8 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 #SBATCH --partition=gpus
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-# Every job on gpu2601 has failed immediately (exit code 0:53, no logs).
-#SBATCH --exclude=gpu2601
+# Nodes in excluded_nodes.txt.
+{exclude_directive}
 
 # Print Slurm job info
 echo "===== Slurm job info ====="
@@ -380,6 +386,7 @@ def main(_):
         plan_horizon, plan_samples = ARM_PLAN_SETTINGS.get(arm_name, (FLAGS.plan_horizon, FLAGS.plan_samples))
         use_planner = (plan_horizon, plan_samples) != (0, 1)
         script = SCRIPT_TEMPLATE.format(
+            exclude_directive=get_exclude_directive(),
             repo_dir=REPO_DIR,
             time=resources['time'],
             mem=resources['mem'],

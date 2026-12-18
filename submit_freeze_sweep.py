@@ -19,6 +19,8 @@ import subprocess
 
 from absl import app, flags, logging
 
+from utils.sweep_utils import get_exclude_directive
+
 FLAGS = flags.FLAGS
 
 flags.DEFINE_list('seeds', ['0'], 'Training seeds.')
@@ -73,6 +75,8 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 #SBATCH --partition=gpus
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
+# Nodes in excluded_nodes.txt.
+{exclude_directive}
 
 # Print Slurm job info
 echo "===== Slurm job info ====="
@@ -146,6 +150,7 @@ def main(_):
 
         freeze_flags = ''.join(f' \\\n    --agent.freeze_{network}_online=True' for network in frozen)
         script = SCRIPT_TEMPLATE.format(
+            exclude_directive=get_exclude_directive(),
             repo_dir=REPO_DIR,
             agent=FLAGS.agent,
             env_name=env_name,

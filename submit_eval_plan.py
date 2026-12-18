@@ -14,6 +14,8 @@ import subprocess
 
 from absl import app, flags, logging
 
+from utils.sweep_utils import get_excluded_nodes
+
 FLAGS = flags.FLAGS
 
 flags.DEFINE_list('run_dirs', None, 'Training run directories (each containing flags.json and params_*.pkl).')
@@ -27,6 +29,8 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPT_DIR = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', 'mpc_sweep')
 
 # Maximum number of jobs per node, in the order that nodes are filled (each job uses 1 GPU, 4 CPUs, and 64G of memory).
+# Jobs are pinned to these nodes with --nodelist, so the nodes in excluded_nodes.txt are skipped here
+# instead of excluded with --exclude.
 JOBS_PER_NODE = {
     'gpu1601': 3,
     'gpu1602': 3,
@@ -112,8 +116,11 @@ def main(_):
 
     settings = get_settings([int(h) for h in FLAGS.plan_horizons], [int(n) for n in FLAGS.plan_samples])
     # One slot per job that a node can run, filling each node up to its limit before moving on to the next.
-    slots = [node for node, limit in JOBS_PER_NODE.items() for _ in range(limit)]
-    assert slots, 'JOBS_PER_NODE has no job slots.'
+    excluded_nodes = set(get_excluded_nodes())
+    for node in sorted(excluded_nodes & set(JOBS_PER_NODE)):
+        logging.warning('Skipping node %s of JOBS_PER_NODE, since it is in excluded_nodes.txt.', node)
+    slots = [node for node, limit in JOBS_PER_NODE.items() if node not in excluded_nodes for _ in range(limit)]
+    assert slots, 'JOBS_PER_NODE has no job slots (outside excluded_nodes.txt).'
     if len(settings) > len(slots):
         logging.warning(
             '%d jobs exceed the capacity of %d jobs (%s); cycling through the nodes again.',

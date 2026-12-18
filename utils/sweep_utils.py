@@ -50,6 +50,24 @@ def get_env_extra_flags(env_name, agent_name):
     return env_flags
 
 
+# File with the Slurm nodes that the submission scripts never use (see get_excluded_nodes).
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXCLUDED_NODES_PATH = os.path.join(REPO_DIR, 'excluded_nodes.txt')
+
+
+def get_excluded_nodes():
+    """Return the Slurm nodes in EXCLUDED_NODES_PATH (one per line; '#' starts a comment)."""
+    with open(EXCLUDED_NODES_PATH, 'r') as f:
+        lines = [line.split('#', 1)[0].strip() for line in f]
+    return [line for line in lines if line]
+
+
+def get_exclude_directive():
+    """Return the #SBATCH line that excludes the nodes of get_excluded_nodes (empty if there are none)."""
+    nodes = get_excluded_nodes()
+    return f'#SBATCH --exclude={",".join(nodes)}' if nodes else ''
+
+
 def get_env_tag(env_name):
     """Return a short name of the environment for run groups and script names (e.g., cube-double-play-task1)."""
     return env_name.replace('-singletask', '').removesuffix('-v0')

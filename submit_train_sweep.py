@@ -19,7 +19,13 @@ import subprocess
 
 from absl import app, flags, logging
 
-from utils.sweep_utils import find_completed_run, get_env_extra_flags, get_env_tag, get_queued_job_names
+from utils.sweep_utils import (
+    find_completed_run,
+    get_env_extra_flags,
+    get_env_tag,
+    get_exclude_directive,
+    get_queued_job_names,
+)
 
 FLAGS = flags.FLAGS
 
@@ -83,8 +89,8 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 #SBATCH --partition=gpus
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-# Every job on gpu2601 has failed immediately (exit code 0:53, no logs), and so did every job on gpu2201 on Dec 9.
-#SBATCH --exclude=gpu2601,gpu2201
+# Nodes in excluded_nodes.txt.
+{exclude_directive}
 
 # Print Slurm job info
 echo "===== Slurm job info ====="
@@ -159,6 +165,7 @@ def main(_):
 
         script = SCRIPT_TEMPLATE.format(
             repo_dir=REPO_DIR,
+            exclude_directive=get_exclude_directive(),
             agent=FLAGS.agent,
             env_name=env_name,
             offline_steps=FLAGS.offline_steps,
