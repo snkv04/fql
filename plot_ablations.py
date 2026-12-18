@@ -6,7 +6,8 @@ dataset + online data) and with online data only. The online-only figures also s
 planner as a grey dashed reference curve. Each row of environments in ENV_ROWS becomes two rows of panels: success
 rate above and episode return below, one panel per environment (side by side), with training steps on the x axis and
 one curve per sweep arm. If an arm has several seeds, the curve is their mean and the shaded band spans their min and
-max.
+max. The last panel of each row averages the environment's tasks: each seed's curve is its mean over the tasks (at the
+evaluation steps that all tasks share), and the curve and band are then taken over seeds as in the other panels.
 
 Read-only on the experiment data: it only opens eval.csv and flags.json files for reading, and writes figures to
 --out_dir only (which must be outside --sweep_dir).
@@ -47,9 +48,16 @@ METRICS = [
 # (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py,
 # the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
 # than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
+# A panel whose env name is a tuple of env names averages them (see load_task_average).
+def env_row(env_prefix, suffix):
+    """Return a row with the panels of the environment's 5 tasks and a last panel with their average."""
+    tasks = [(f'{env_prefix}-task{t}{suffix}', f'{env_prefix}-task{t}') for t in range(1, 6)]
+    return tasks + [(tuple(env for env, _ in tasks), f'{env_prefix}-all_tasks')]
+
+
 ENV_ROWS = [
-    [(f'cube-double-play-task{t}_a1000_g0.995', f'cube-double-play-task{t}') for t in range(1, 6)],
-    [(f'antmaze-large-navigate-task{t}_a10_g0.995', f'antmaze-large-navigate-task{t}') for t in range(1, 6)],
+    env_row('cube-double-play', '_a1000_g0.995'),
+    env_row('antmaze-large-navigate', '_a10_g0.995'),
 ]
 
 # Fixed categorical order (validated palette): slot 1 is always the default planner.
@@ -107,29 +115,66 @@ plt.rcParams.update(
 )
 
 
-def load_arm(env, arm, metric):
-    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps) for one run group.
+def load_seed_curves(env, arm, metric):
+    """Return ({seed: {step: metric value}}, offline_steps) for one run group.
 
-    Runs without an eval.csv (crashed or requeued jobs) are skipped. Seeds are aligned on the steps they share.
+    Runs without an eval.csv (crashed or requeued jobs) are skipped. Run folders end with _sd<seed> (see get_exp_name in
+    utils/log_utils.py). If a seed has several runs, the latest one (by folder name, which starts with its start time)
+    is used.
     """
     group_dir = os.path.join(FLAGS.sweep_dir, f'{FLAGS.run_group_prefix}_{env}_{arm}')
-    curves = []
+    curves = {}
     offline_steps = None
     for eval_path in sorted(glob.glob(os.path.join(group_dir, '*', 'eval.csv'))):
         with open(eval_path, 'r', newline='') as f:
             rows = [r for r in csv.DictReader(f) if r.get(metric) not in (None, '')]
         if not rows:
             continue
-        curves.append({int(float(r['step'])): float(r[metric]) for r in rows})
+        seed = os.path.basename(os.path.dirname(eval_path)).rsplit('_sd', 1)[-1]
+        curves[seed] = {int(float(r['step'])): float(r[metric]) for r in rows}
         flags_path = os.path.join(os.path.dirname(eval_path), 'flags.json')
         if offline_steps is None and os.path.exists(flags_path):
             with open(flags_path, 'r') as f:
                 offline_steps = json.load(f).get('offline_steps')
+    return curves, offline_steps
+
+
+def stack_curves(curves):
+    """Return (steps, values with shape (num_curves, num_steps)) of curves ({step: value}), on the steps they share."""
+    steps = sorted(set.intersection(*(set(c) for c in curves)))
+    return np.array(steps), np.array([[c[s] for s in steps] for c in curves])
+
+
+def load_arm(env, arm, metric):
+    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps) for one run group.
+
+    Seeds are aligned on the steps they share. Returns (None, None, offline_steps) if the run group has no data.
+    """
+    curves, offline_steps = load_seed_curves(env, arm, metric)
     if not curves:
         return None, None, offline_steps
-    steps = sorted(set.intersection(*(set(c) for c in curves)))
-    returns = np.array([[c[s] for s in steps] for c in curves])
-    return np.array(steps), returns, offline_steps
+    return (*stack_curves(list(curves.values())), offline_steps)
+
+
+def load_task_average(envs, arm, metric):
+    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps), where each seed's values
+    are its mean over the run groups of the tasks `envs`.
+
+    Only the seeds that every task has are used, at the evaluation steps that all of their runs share (so the average
+    stops at the slowest run). Returns (None, None, offline_steps) if no seed has data for every task.
+    """
+    task_curves = []
+    offline_steps = None
+    for env in envs:
+        curves, env_offline_steps = load_seed_curves(env, arm, metric)
+        task_curves.append(curves)
+        offline_steps = offline_steps or env_offline_steps
+    seeds = sorted(set.intersection(*(set(curves) for curves in task_curves)))
+    if not seeds:
+        return None, None, offline_steps
+    steps, _ = stack_curves([curves[seed] for curves in task_curves for seed in seeds])
+    values = np.array([np.mean([[curves[seed][s] for s in steps] for curves in task_curves], axis=0) for seed in seeds])
+    return steps, values, offline_steps
 
 
 def plot_figure(name, curves):
@@ -153,9 +198,12 @@ def plot_figure(name, curves):
     for ax, (env, title), metric, is_top, is_bottom in panels:
         offline_steps = None
         for label, arm, style in curves:
-            steps, values, arm_offline_steps = load_arm(env, arm, metric)
+            if isinstance(env, tuple):
+                steps, values, arm_offline_steps = load_task_average(env, arm, metric)
+            else:
+                steps, values, arm_offline_steps = load_arm(env, arm, metric)
             if steps is None:
-                print(f'  [missing] {env} / {arm} / {metric}: no eval.csv found')
+                print(f'  [missing] {title} / {arm} / {metric}: no eval.csv found (for some seed of every task)')
                 continue
             offline_steps = offline_steps or arm_offline_steps
             is_reference = (label, arm, style) == REFERENCE
@@ -166,11 +214,12 @@ def plot_figure(name, curves):
             (line,) = ax.plot(steps, values.mean(0), label=label, **line_kwargs, **style)
             handles[label] = line
             print(
-                f'  {env} / {arm} / {metric}: {len(values)} seed(s), {len(steps)} evals, '
+                f'  {title} / {arm} / {metric}: {len(values)} seed(s), {len(steps)} evals, '
                 f'final {values.mean(0)[-1]:.3f}'
             )
         if is_top:
-            ax.set_title(title, fontsize=19.5, pad=12, family='monospace')
+            # Titles longer than the per-task ones (e.g. antmaze-large-navigate-all_tasks) are shrunk to fit the panel.
+            ax.set_title(title, fontsize=19.5 * min(1, 28 / len(title)), pad=12, family='monospace')
         if metric == 'evaluation/success':
             ax.set_ylim(-0.03, 1.03)
         if is_bottom:
