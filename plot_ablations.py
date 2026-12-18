@@ -45,16 +45,17 @@ METRICS = [
 # the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
 # than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
 ENV_ROWS = [
-    # [
-    #     ('cube-double-play-task1', 'Cube Double ("Play" dataset) — Task 1'),
-    #     ('cube-double-play-task2', 'Cube Double ("Play" dataset) — Task 2'),
-    #     ('cube-triple-play-task1', 'Cube Triple ("Play" dataset) — Task 1'),
-    # ],
     [
+        ('cube-double-play-task1', 'cube-double-play-task1'),
+        ('cube-double-play-task2', 'cube-double-play-task2'),
+        ('cube-double-play-task3_a1000_g0.995', 'cube-double-play-task3'),
         ('cube-double-play-task4_a1000_g0.995', 'cube-double-play-task4'),
         ('cube-double-play-task5_a1000_g0.995', 'cube-double-play-task5'),
+        ('cube-triple-play-task1', 'cube-triple-play-task1'),
         ('antmaze-large-navigate-task1', 'antmaze-large-navigate-task1'),
         ('antmaze-large-navigate-task2', 'antmaze-large-navigate-task2'),
+        ('antmaze-large-navigate-task4_a100_g0.995', 'antmaze-large-navigate-task4'),
+        ('antmaze-large-navigate-task5_a100_g0.995', 'antmaze-large-navigate-task5'),
     ],
 ]
 
@@ -77,6 +78,8 @@ FIGURES = {
         ('Offline + online data', 'combined'),
         ('Online data only', 'online'),
         ('Online data only, BC + dynamics frozen', 'online_frz-bc-dyn'),
+        ('Online data only, BC frozen', 'online_frz-bc'),
+        ('Online data only, dynamics frozen', 'online_frz-dyn'),
     ],
 }
 
@@ -182,7 +185,8 @@ def plot_figure(name, curves):
         [handles[l] for l in labels],
         labels,
         loc='outside lower center',
-        ncol=len(labels),
+        # One row if the labels are short enough to fit (the freezing figure's five do), otherwise two rows.
+        ncol=len(labels) if sum(len(l) for l in labels) <= 90 else (len(labels) + 1) // 2,
         frameon=False,
         prop={'weight': 'bold'},
         columnspacing=1.2,
