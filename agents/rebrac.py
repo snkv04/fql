@@ -234,6 +234,7 @@ def get_config():
             tanh_squash=True,  # Whether to squash actions with tanh.
             actor_fc_scale=0.01,  # Final layer initialization scale for actor.
             alpha_actor=0.0,  # Actor BC coefficient.
+            online_alpha_actor=ml_collections.config_dict.placeholder(float),  # alpha_actor during online fine-tuning (None: use alpha_actor).
             alpha_critic=0.0,  # Critic BC coefficient.
             actor_freq=2,  # Actor update frequency.
             actor_noise=0.2,  # Actor noise scale.

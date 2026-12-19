@@ -315,6 +315,8 @@ def main(_):
                 online_overrides = {}
                 if config.get('online_alpha') is not None:
                     online_overrides['alpha'] = config['online_alpha']
+                if config.get('online_alpha_actor') is not None:
+                    online_overrides['alpha_actor'] = config['online_alpha_actor']
                 if config['agent_name'] in FQL_AGENTS:
                     if config['online_use_q_loss'] is not None:
                         online_overrides['use_q_loss'] = config['online_use_q_loss']

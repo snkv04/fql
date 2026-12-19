@@ -49,7 +49,10 @@ flags.DEFINE_list(
     'Environment (dataset) names.',
 )
 flags.DEFINE_list(
-    'alphas', ['3', '10', '30', '100', '300', '1000', '3000', '10000'], 'BC coefficients (--agent.alpha).'
+    'alphas', ['3', '10', '30', '100', '300', '1000', '3000', '10000'], 'BC coefficients (--agent.<alpha_name>).'
+)
+flags.DEFINE_string(
+    'alpha_name', 'alpha', 'Agent config field that --alphas sets (e.g., alpha_actor for agents/rebrac.py).'
 )
 flags.DEFINE_list('discounts', ['0.99', '0.995'], 'Discount factors (--agent.discount).')
 flags.DEFINE_list('seeds', ['0'], 'Training seeds.')
@@ -118,7 +121,7 @@ python main.py \\
     --env_name={env_name} \\
     --offline_steps={offline_steps} \\
     --online_steps={online_steps} \\
-    --agent.alpha={alpha} \\
+    --agent.{alpha_name}={alpha} \\
     --agent.discount={discount} \\
     --save_subdir=sweeps/{sweep_name} \\
     --run_group={run_group} \\
@@ -171,6 +174,7 @@ def main(_):
             env_name=env_name,
             offline_steps=FLAGS.offline_steps,
             online_steps=FLAGS.online_steps,
+            alpha_name=FLAGS.alpha_name,
             alpha=alpha,
             discount=discount,
             sweep_name=FLAGS.sweep_name,
