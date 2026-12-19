@@ -311,18 +311,19 @@ def main(_):
                     jax.block_until_ready(update_info)
         else:
             # Online fine-tuning.
-            if i == FLAGS.offline_steps + 1 and config['agent_name'] in FQL_AGENTS:
+            if i == FLAGS.offline_steps + 1:
                 online_overrides = {}
-                if config['online_alpha'] is not None:
+                if config.get('online_alpha') is not None:
                     online_overrides['alpha'] = config['online_alpha']
-                if config['online_use_q_loss'] is not None:
-                    online_overrides['use_q_loss'] = config['online_use_q_loss']
-                module_names = ['bc', 'actor', 'critic']
-                if 'freeze_dynamics_online' in config:
-                    module_names.append('dynamics')  # fql_plan's dynamics model can also be frozen.
-                for module_name in module_names:
-                    if config[f'freeze_{module_name}_online']:
-                        online_overrides[f'freeze_{module_name}'] = True
+                if config['agent_name'] in FQL_AGENTS:
+                    if config['online_use_q_loss'] is not None:
+                        online_overrides['use_q_loss'] = config['online_use_q_loss']
+                    module_names = ['bc', 'actor', 'critic']
+                    if 'freeze_dynamics_online' in config:
+                        module_names.append('dynamics')  # fql_plan's dynamics model can also be frozen.
+                    for module_name in module_names:
+                        if config[f'freeze_{module_name}_online']:
+                            online_overrides[f'freeze_{module_name}'] = True
                 if online_overrides:
                     # Switch to the online config (the update is re-jitted since the config is static).
                     agent = agent.replace(config=agent.config.copy(online_overrides))

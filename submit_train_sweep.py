@@ -144,7 +144,8 @@ def main(_):
         extra_flags = get_env_extra_flags(env_name, agent_name) + FLAGS.extra_flags.split()
         agent_tag = '' if agent_name == DEFAULT_AGENT_NAME else f'_{agent_name}'
         run_group = f'{FLAGS.run_group_prefix}{agent_tag}_{env_tag}_a{alpha}_g{discount}'
-        script_name = f'train_{agent_name}_{env_tag}_a{alpha}_g{discount}_sd{seed}.sh'
+        # The script name is also the Slurm job name, so it includes the sweep name to tell sweeps apart in the queue.
+        script_name = f'train_{FLAGS.sweep_name}_{agent_name}_{env_tag}_a{alpha}_g{discount}_sd{seed}.sh'
         script_path = os.path.join(script_dir, script_name)
 
         # Skip jobs that already completed or are pending or running (unless --force).
