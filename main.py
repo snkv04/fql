@@ -105,6 +105,13 @@ flags.DEFINE_integer(
     'Number of initial online steps (WSRL warm start) that only collect data with the pre-trained policy, '
     'without updating the agent.',
 )
+flags.DEFINE_float(
+    'collection_temperature',
+    1.0,
+    'Action sampling temperature for online data collection. It multiplies the standard deviation of the exploration '
+    'noise: 1 for IQL with const_std=True, and actor_noise for ReBRAC (whose target action noise is not affected). '
+    'Unused by flow policies (e.g., FQL) and with --collect_with_planner.',
+)
 finetuning_buffer_names = ['offline', 'combined', 'online']
 flags.DEFINE_enum(
     'actor_finetuning_buffer',
@@ -212,6 +219,7 @@ def main(_):
     if FLAGS.video_episodes > 0:
         assert 'singletask' in FLAGS.env_name, 'Rendering is currently only supported for OGBench environments.'
     assert FLAGS.utd_ratio >= 1, 'UTD ratio must be a positive integer.'
+    assert FLAGS.collection_temperature >= 0, 'Collection temperature must be nonnegative.'
     assert FLAGS.warmup_steps >= 0, 'Warmup steps must be a nonnegative integer.'
     assert 0 < FLAGS.anchor_fraction <= 1, '--anchor_fraction must be in (0, 1].'
     if FLAGS.dynamics_finetuning_buffer is None:
@@ -341,7 +349,9 @@ def main(_):
                 if collect_with_planner:
                     action = agent.plan_actions(ob, key)[0]
                 else:
-                    action = agent.sample_actions(observations=ob, temperature=1, seed=key)
+                    action = agent.sample_actions(
+                        observations=ob, temperature=FLAGS.collection_temperature, seed=key
+                    )
                 action = np.array(action)  # Waits for the action, so that it is timed here.
 
             with timer('env_step'):
