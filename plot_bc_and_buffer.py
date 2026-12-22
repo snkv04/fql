@@ -1,16 +1,17 @@
 """Plot the online fine-tuning sweeps over the BC coefficient, with and without offline data and the BC term online, and
 with different numbers of warmup steps.
 
-Makes one figure per algorithm in ALGORITHMS (IQL with DDPG+BC, and ReBRAC). Each figure is a table of cells. The columns
+Makes one figure per (algorithm, environment) pair, for the algorithms in ALGORITHMS (IQL with DDPG+BC, and ReBRAC) and the
+environments in ENV_COLORS. Each figure is a table of cells. The columns
 are: offline data retained during fine-tuning, no offline data, and no offline data with each number of warmup steps in
 --warmups. The rows are: BC term kept (top) or dropped (bottom) during fine-tuning. Each cell has two panels, success rate
-and episode return, with training steps on the x axis and one curve per (environment, BC coefficient). Each environment
+and episode return, with training steps on the x axis and one curve per BC coefficient. Each environment
 has its own color family, with darker shades for larger coefficients (and a second family for coefficients above 10), and
 the colors are the same in all cells and figures. If a run group has several seeds, the curve is their mean and the shaded
 band spans their min and max. The style follows plot_ablations.py, but with the font Computer Modern.
 
-With warmups, the figures are named <algorithm>_warmup. Without them (--warmups=), they are named <algorithm>, and have only
-the first two columns.
+With warmups, the figures are named <algorithm>_<environment>_warmup. Without them (--warmups=), they are named
+<algorithm>_<environment>, and have only the first two columns.
 
 Read-only on the experiment data: it only opens eval.csv and flags.json files for reading, and writes figures to
 --out_dir only (which must be outside --sweeps_dir).
@@ -18,7 +19,7 @@ Read-only on the experiment data: it only opens eval.csv and flags.json files fo
 Usage:
     python plot_bc_and_buffer.py
     python plot_bc_and_buffer.py --warmups=
-    python plot_bc_and_buffer.py --algorithms=rebrac --nolegend --notitle
+    python plot_bc_and_buffer.py --algorithms=rebrac --envs=cube-double-play-task2 --nolegend --notitle
 """
 
 import csv
@@ -45,10 +46,17 @@ flags.DEFINE_string('out_dir', 'figures/bc_and_buffer', 'Directory to write the 
 flags.DEFINE_string('format', 'pdf', 'Figure file format (png, pdf, svg).')
 flags.DEFINE_list('algorithms', ['iql', 'rebrac'], 'Algorithms to plot (keys of ALGORITHMS).')
 flags.DEFINE_list(
+    'envs',
+    ['antmaze-large-navigate-task1', 'cube-double-play-task2'],
+    'Environments to plot, one figure each (keys of ENV_COLORS).',
+)
+flags.DEFINE_list(
     'warmups', ['5', '10', '20', '40'], 'Warmup steps (in thousands) with their own column (--warmups= for none).'
 )
 flags.DEFINE_bool('legend', True, 'Whether to show the legend (--nolegend to remove it).')
-flags.DEFINE_bool('title', True, "Whether to show the algorithm's name as the title (--notitle to remove it).")
+flags.DEFINE_bool(
+    'title', True, "Whether to show the algorithm's and environment's names as the title (--notitle to remove it)."
+)
 
 # Metrics plotted in every cell, left to right (or top to bottom with warmup columns): (eval.csv column, y axis label).
 METRICS = [
@@ -252,17 +260,14 @@ def get_columns(algorithm):
     ]
 
 
-def add_legend(fig, algorithm, plotted):
-    """Add the legend, with one row per color family: the environment's name, then its curves.
+def add_legend(fig, algorithm, env, plotted):
+    """Add the legend for one environment, with one row per color family: its coefficient range, then its curves.
 
-    The row for LARGE_ALPHAS is left out if none of them is in `plotted`, the set of plotted (env, alpha).
+    The row for LARGE_ALPHAS is left out if none of them is in `plotted`, the set of plotted alphas.
     """
-    rows = [(env, env, ALPHAS) for env in ENV_COLORS]
-    rows += [
-        (f'{env} (cont.)', env, LARGE_ALPHAS)
-        for env in LARGE_ALPHA_ENV_COLORS
-        if any((env, alpha) in plotted for alpha in LARGE_ALPHAS)
-    ]
+    rows = [(f'{algorithm["alpha_label"]}$\leq${ALPHAS[-1]}', env, ALPHAS)]
+    if env in LARGE_ALPHA_ENV_COLORS and any(alpha in plotted for alpha in LARGE_ALPHAS):
+        rows.append((f'{algorithm["alpha_label"]}$\geq${LARGE_ALPHAS[0]}', env, LARGE_ALPHAS))
     # The legend is filled column by column.
     handles = [Line2D([], [], linestyle='none') for _ in rows]
     labels = [name for name, _, _ in rows]
@@ -285,11 +290,13 @@ def add_legend(fig, algorithm, plotted):
         handletextpad=0.5,
     )
     for text in legend.get_texts()[: len(rows)]:
-        text.set_family('monospace')
+        text.set_fontweight('bold')
 
 
-def plot_figure(name):
+def plot_figure(name, env):
+    """Plot the figure of one algorithm (key of ALGORITHMS) in one environment (key of ENV_COLORS)."""
     algorithm = ALGORITHMS[name]
+    env_colors = {alpha: color for (color_env, alpha), color in COLORS.items() if color_env == env}
     columns = get_columns(algorithm)
     # The panels of a cell are side by side, or stacked if there are more than two columns (to limit the figure's width).
     stacked = len(columns) > 2
@@ -331,7 +338,7 @@ def plot_figure(name):
                 metric_axes[metric].append(ax)
                 cells.setdefault((r, c), []).append(ax)
                 offline_steps = None
-                for (env, alpha), color in COLORS.items():
+                for alpha, color in env_colors.items():
                     for group in groups[bc_term]:
                         group_dir = os.path.join(FLAGS.sweeps_dir, f'{group}_{env}_a{alpha}_g{DISCOUNT}')
                         steps, values, group_offline_steps = load_run_group(group_dir, metric)
@@ -339,15 +346,15 @@ def plot_figure(name):
                             break
                     else:
                         if m == 0:
-                            print(f'  [missing] {cell_name} / {env} / a{alpha}')
+                            print(f'  [missing] {cell_name} / a{alpha}')
                         continue
-                    plotted.add((env, alpha))
+                    plotted.add(alpha)
                     offline_steps = offline_steps or group_offline_steps
                     if len(values) > 1:
                         ax.fill_between(steps, values.min(0), values.max(0), color=color, alpha=0.15, linewidth=0)
                     ax.plot(steps, values.mean(0), color=color, linewidth=2.75)
                     print(
-                        f'  {cell_name} / {env} / a{alpha} / {metric}: {len(values)} seed(s), '
+                        f'  {cell_name} / a{alpha} / {metric}: {len(values)} seed(s), '
                         f'last step {steps[-1]}, final {values.mean(0)[-1]:.3f}'
                     )
                 # With stacked panels, only the first column has y axis labels, since all columns have the same axes.
@@ -375,12 +382,12 @@ def plot_figure(name):
                 ax.set_ylim(min(lo for lo, _ in ylims), max(hi for _, hi in ylims))
 
     if FLAGS.title:
-        fig.suptitle(algorithm['title'], fontsize=36, fontweight='bold')
+        fig.suptitle(f'{algorithm["title"]}: {env}', fontsize=36, fontweight='bold')
     if FLAGS.legend:
-        add_legend(fig, algorithm, plotted)
+        add_legend(fig, algorithm, env, plotted)
     add_separators(fig, cells, headings, len(columns))
 
-    out_path = os.path.join(FLAGS.out_dir, f'{name}{"_warmup" if FLAGS.warmups else ""}.{FLAGS.format}')
+    out_path = os.path.join(FLAGS.out_dir, f'{name}_{env}{"_warmup" if FLAGS.warmups else ""}.{FLAGS.format}')
     # Fit the page to the contents with a small margin, so that the title is not cut off.
     fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.1)
     plt.close(fig)
@@ -395,10 +402,14 @@ def main(_):
     for name in FLAGS.algorithms:
         if name not in ALGORITHMS:
             raise ValueError(f'Unknown algorithm {name} (available: {", ".join(ALGORITHMS)}).')
+    for env in FLAGS.envs:
+        if env not in ENV_COLORS:
+            raise ValueError(f'Unknown environment {env} (available: {", ".join(ENV_COLORS)}).')
     os.makedirs(FLAGS.out_dir, exist_ok=True)
     for name in FLAGS.algorithms:
-        print(f'Figure "{name}":')
-        plot_figure(name)
+        for env in FLAGS.envs:
+            print(f'Figure "{name}" / {env}:')
+            plot_figure(name, env)
 
 
 if __name__ == '__main__':
