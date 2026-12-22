@@ -1,7 +1,7 @@
 """Plot the online fine-tuning sweeps over the BC coefficient, with and without offline data and the BC term online, and
 with different numbers of warmup steps.
 
-Makes one figure per (algorithm, environment) pair, for the algorithms in ALGORITHMS (IQL with DDPG+BC, and ReBRAC) and the
+Makes one figure per (algorithm, environment) pair, for the algorithms in ALGORITHMS (IQL with DDPG+BC, ReBRAC, and TD3 with an optional BC term) and the
 environments in ENV_COLORS. Each figure is a table of cells. The columns
 are: offline data retained during fine-tuning, no offline data, and no offline data with each number of warmup steps in
 --warmups. The rows are: BC term kept (top) or dropped (bottom) during fine-tuning. Each cell has two panels, success rate
@@ -115,6 +115,19 @@ ALGORITHMS = {
         },
         warmup_group='rebrac_online_{bc}_wu{warmup}k/online_{bc}_wu{warmup}k_rebrac',
         # The runs of `groups` have the same settings as the controls, so they are used for coefficients without controls.
+        control_fallback=True,
+    ),
+    'td3': dict(
+        title='TD3 (+BC)',
+        alpha_label=r'$\alpha_{\mathrm{actor}}$',
+        groups={
+            ('combined', 'bc'): 'td3_combined_hp_sweep/combined_td3',
+            ('combined', 'no-bc'): 'td3_combined_no-bc_hp_sweep/combined-no-bc_td3',
+            ('online', 'bc'): 'td3_online_hp_sweep/online_td3',
+            ('online', 'no-bc'): 'td3_online_no-bc_hp_sweep/online-no-bc_td3',
+        },
+        # No warmup sweep has been run for TD3 yet; this is the name it would have, following ReBRAC's.
+        warmup_group='td3_online_{bc}_wu{warmup}k/online_{bc}_wu{warmup}k_td3',
         control_fallback=True,
     ),
 }
