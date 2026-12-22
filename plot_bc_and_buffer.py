@@ -143,6 +143,7 @@ ENV_COLORS = {
 }
 # The same for LARGE_ALPHAS.
 LARGE_ALPHA_ENV_COLORS = {
+    'antmaze-large-navigate-task1': ['#d4b8f0', '#8a3fd1', '#2e0a52'],
     'cube-double-play-task2': ['#8fe0c0', '#00a37a', '#003d2e'],
 }
 
@@ -439,15 +440,18 @@ def add_full_legend(fig, algorithm, env, plotted):
     """Add the legend of the full table for one environment, with one row per color family: its coefficient range,
     then its curves.
 
-    The row for LARGE_ALPHAS is left out if none of them is in `plotted`, the set of plotted alphas.
+    Only the alphas in `plotted`, the set of plotted alphas, are listed, and a row with none of them is left out.
     """
     rows = [(f'{algorithm["alpha_label"]}$\\leq${ALPHAS[-1]}', env, ALPHAS)]
-    if env in LARGE_ALPHA_ENV_COLORS and any(alpha in plotted for alpha in LARGE_ALPHAS):
+    if env in LARGE_ALPHA_ENV_COLORS:
         rows.append((f'{algorithm["alpha_label"]}$\\geq${LARGE_ALPHAS[0]}', env, LARGE_ALPHAS))
+    rows = [(name, env, [alpha for alpha in alphas if alpha in plotted]) for name, env, alphas in rows]
+    rows = [row for row in rows if row[2]]
+    num_columns = max((len(alphas) for _, _, alphas in rows), default=0)
     # The legend is filled column by column.
     handles = [Line2D([], [], linestyle='none') for _ in rows]
     labels = [name for name, _, _ in rows]
-    for i in range(len(ALPHAS)):
+    for i in range(num_columns):
         for _, env, alphas in rows:
             if i < len(alphas):
                 handles.append(Line2D([], [], color=COLORS[env, alphas[i]], linewidth=5))
@@ -459,7 +463,7 @@ def add_full_legend(fig, algorithm, env, plotted):
         handles,
         labels,
         loc='outside lower center',
-        ncol=1 + len(ALPHAS),
+        ncol=1 + num_columns,
         frameon=False,
         columnspacing=1.2,
         handlelength=1.3,
