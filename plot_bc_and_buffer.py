@@ -13,6 +13,12 @@ band spans their min and max. The style follows plot_ablations.py, but with the 
 With warmups, the figures are named <algorithm>_<environment>_warmup. Without them (--warmups=), they are named
 <algorithm>_<environment>, and have only the first two columns.
 
+With --details=best_per_warmup, each figure instead has one curve per column of the table (each warmup, no warmup,
+and retaining offline data), for the BC coefficient with the highest success AUC during online fine-tuning in that
+column. The candidates of each column are its coefficients whose runs have finished, and ties are broken by the episode
+return AUC. The rows are the BC terms, and the columns the metrics. These figures are named
+<algorithm>_<environment>_best.
+
 Read-only on the experiment data: it only opens eval.csv and flags.json files for reading, and writes figures to
 --out_dir only (which must be outside --sweeps_dir).
 
@@ -20,9 +26,11 @@ Usage:
     python plot_bc_and_buffer.py
     python plot_bc_and_buffer.py --warmups=
     python plot_bc_and_buffer.py --algorithms=rebrac --envs=cube-double-play-task2 --nolegend --notitle
+    python plot_bc_and_buffer.py --details=best_per_warmup
 """
 
 import csv
+import dataclasses
 import functools
 import glob
 import json
@@ -55,6 +63,13 @@ flags.DEFINE_list(
     ['5', '10', '20', '40', '80', '160', '320', '640'],
     'Warmup steps (in thousands) with their own column (--warmups= for none).',
 )
+flags.DEFINE_enum(
+    'details',
+    'full',
+    ['full', 'best_per_warmup'],
+    'full: one curve per BC coefficient in each column of the table. best_per_warmup: one curve per column, for its BC '
+    'coefficient with the highest online success AUC.',
+)
 flags.DEFINE_bool('legend', True, 'Whether to show the legend (--nolegend to remove it).')
 flags.DEFINE_bool(
     'title', True, "Whether to show the algorithm's and environment's names as the title (--notitle to remove it)."
@@ -65,6 +80,7 @@ METRICS = [
     ('evaluation/success', 'Success rate'),
     ('evaluation/episode.return', 'Episode return'),
 ]
+SUCCESS, RETURN = (metric for metric, _ in METRICS)
 
 # Rows of the table (BC term): (key, heading).
 BC_TERMS = [
@@ -160,9 +176,51 @@ plt.rcParams.update(
 )
 
 
+@dataclasses.dataclass(frozen=True)
+class Curve:
+    """One metric of one run group: its eval steps, values per seed, and the schedule of its runs."""
+
+    steps: np.ndarray  # Eval steps shared by all seeds, shape (num_steps,).
+    values: np.ndarray  # Metric values per seed, shape (num_seeds, num_steps).
+    offline_steps: int
+    total_steps: int  # Offline plus online steps.
+    eval_interval: int
+
+    @property
+    def mean(self):
+        return self.values.mean(0)
+
+    @property
+    def finished(self):
+        """Whether every seed reached the last evaluation of the schedule."""
+        return self.steps[-1] + max(self.eval_interval, 1) > self.total_steps
+
+    def online_auc(self):
+        """Return the normalized area under the mean curve during online fine-tuning (its average over that phase).
+
+        Uses the trapezoidal rule over the evaluations from the start of fine-tuning on, divided by the length of that
+        window. Returns None if there are fewer than two such evaluations.
+        """
+        online = self.steps >= self.offline_steps
+        steps, mean = self.steps[online], self.mean[online]
+        if len(steps) < 2:
+            return None
+        return float(np.trapz(mean, steps) / (steps[-1] - steps[0]))
+
+
+@dataclasses.dataclass(frozen=True)
+class Column:
+    """A setting of the sweep: a column of the full table, and a curve of the best_per_warmup figure."""
+
+    heading: str  # Column heading of the full table.
+    label: str  # Name in the best_per_warmup legend.
+    groups: dict  # BC term -> run group folders; for each curve, the first one with data is used.
+    warmup: int | None = None  # Warmup steps in thousands, or None if offline data is retained.
+
+
 @functools.lru_cache(maxsize=None)
 def load_runs(group_dir):
-    """Return [(seed, eval.csv rows, offline steps)] of the runs in one run group, sorted by start time.
+    """Return [(seed, eval.csv rows, flags.json contents)] of the runs in one run group, sorted by start time.
 
     Runs without evaluations are skipped.
     """
@@ -173,28 +231,158 @@ def load_runs(group_dir):
             rows = list(csv.DictReader(f))
         if rows:
             with open(os.path.join(run_dir, 'flags.json'), 'r') as f:
-                offline_steps = json.load(f)['offline_steps']
-            runs.append((os.path.basename(run_dir).rsplit('_sd', 1)[-1], rows, offline_steps))
+                run_flags = json.load(f)
+            runs.append((os.path.basename(run_dir).rsplit('_sd', 1)[-1], rows, run_flags))
     return runs
 
 
 def load_run_group(group_dir, metric):
-    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps) for one run group.
+    """Return the Curve of one metric in one run group, or None if there is no data.
 
     Runs without evaluations are skipped. If a seed has several runs, the latest one (by folder name, which starts with its
-    start time) is used. Seeds are aligned on the steps they share. Returns (None, None, None) if there is no data.
+    start time) is used. Seeds are aligned on the steps they share.
     """
     curves = {}
-    offline_steps = None
-    for seed, rows, run_offline_steps in load_runs(group_dir):
+    run_flags = None
+    for seed, rows, flags_json in load_runs(group_dir):
         rows = [r for r in rows if r.get(metric) not in (None, '')]
         if rows:
             curves[seed] = {int(float(r['step'])): float(r[metric]) for r in rows}
-            offline_steps = run_offline_steps
+            run_flags = flags_json
     if not curves:
-        return None, None, None
+        return None
     steps = sorted(set.intersection(*(set(c) for c in curves.values())))
-    return np.array(steps), np.array([[c[s] for s in steps] for c in curves.values()]), offline_steps
+    return Curve(
+        steps=np.array(steps),
+        values=np.array([[c[s] for s in steps] for c in curves.values()]),
+        offline_steps=run_flags['offline_steps'],
+        total_steps=run_flags['offline_steps'] + run_flags['online_steps'],
+        eval_interval=run_flags['eval_interval'],
+    )
+
+
+def load_curve(groups, env, alpha, metric):
+    """Return the Curve of the first of the run group folders `groups` with data for (env, alpha, metric), or None."""
+    for group in groups:
+        curve = load_run_group(os.path.join(FLAGS.sweeps_dir, f'{group}_{env}_a{alpha}_g{DISCOUNT}'), metric)
+        if curve is not None:
+            return curve
+    return None
+
+
+def get_env_alphas(env):
+    """Return the BC coefficients with a color in the environment, from the smallest to the largest."""
+    return [alpha for color_env, alpha in COLORS if color_env == env]
+
+
+def get_columns(algorithm):
+    """Return the settings of the sweep (columns of the full table) as a list of Column."""
+    groups = algorithm['groups']
+    bc_terms = [bc_term for bc_term, _ in BC_TERMS]
+    combined = {bc_term: [groups['combined', bc_term]] for bc_term in bc_terms}
+    online = {bc_term: [groups['online', bc_term]] for bc_term in bc_terms}
+    if not FLAGS.warmups:
+        return [
+            Column('Retaining offline data during finetuning', 'Retaining offline data', combined),
+            Column('No offline data during finetuning', 'No offline data', online, warmup=0),
+        ]
+
+    def get_warmup_groups(warmup):
+        return {bc_term: [algorithm['warmup_group'].format(bc=bc_term, warmup=warmup)] for bc_term in bc_terms}
+
+    control = get_warmup_groups(0)
+    if algorithm['control_fallback']:
+        control = {bc_term: control[bc_term] + online[bc_term] for bc_term in bc_terms}
+    return [
+        Column('Retaining offline data,\nno warmup', 'Retaining offline data', combined),
+        Column('No offline data,\nno warmup', 'No warmup', control, warmup=0),
+        *[
+            Column(
+                f'No offline data,\n{warmup}k warmup steps', f'{warmup}k warmup', get_warmup_groups(warmup), int(warmup)
+            )
+            for warmup in FLAGS.warmups
+        ],
+    ]
+
+
+def select_best_alphas(columns, env, bc_term):
+    """Select the BC coefficient with the highest online success AUC in each column, for one environment and BC term.
+
+    Each column picks from its own candidates: the coefficients whose runs in that column have finished (so columns may
+    have different candidates). Ties are broken by the online episode return AUC.
+
+    Returns:
+        A list with, for each column, None if no candidate is left, or a dict with the selected `alpha`, its `curves`
+        ({metric: Curve}), and its `auc` ({metric: online AUC}).
+    """
+    print(f'  {bc_term}:')
+    selections = []
+    for column in columns:
+        candidates = {}
+        for alpha in get_env_alphas(env):
+            alpha_curves = {metric: load_curve(column.groups[bc_term], env, alpha, metric) for metric, _ in METRICS}
+            if any(curve is None for curve in alpha_curves.values()):
+                continue  # Not run (or no evaluations yet).
+            if not all(curve.finished for curve in alpha_curves.values()):
+                print(f'    [unfinished] {column.label} / a{alpha}: skipped')
+                continue
+            candidates[alpha] = alpha_curves
+        if not candidates:
+            print(f'    [missing] {column.label}: no finished run')
+            selections.append(None)
+            continue
+        scores = {
+            alpha: {metric: curve.online_auc() for metric, curve in alpha_curves.items()}
+            for alpha, alpha_curves in candidates.items()
+        }
+        best = max(scores, key=lambda alpha: tuple(scores[alpha][metric] for metric, _ in METRICS))
+        selections.append(dict(alpha=best, curves=candidates[best], auc=scores[best]))
+        print(
+            f'    {column.label}: a{best} (success AUC {scores[best][SUCCESS]:.3f}, '
+            f'return AUC {scores[best][RETURN]:.1f}; out of {", ".join(candidates)})'
+        )
+    return selections
+
+
+def plot_curve(ax, curve, **kwargs):
+    """Plot the mean of a curve, with a band from the min to the max over seeds if there are several."""
+    if len(curve.values) > 1:
+        ax.fill_between(
+            curve.steps, curve.values.min(0), curve.values.max(0), color=kwargs['color'], alpha=0.15, linewidth=0
+        )
+    ax.plot(curve.steps, curve.mean, linewidth=2.75, **kwargs)
+
+
+def style_axis(ax, offline_steps, ylabel=None, xlabel=None):
+    """Format the x axis in millions of steps, mark the end of offline training, and remove the top and right spines."""
+    if ylabel:
+        ax.set_ylabel(ylabel, labelpad=6)
+    if xlabel:
+        ax.set_xlabel(xlabel)
+    ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(500_000))
+    ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f'{x / 1e6:g}M' if x else '0'))
+    if offline_steps:
+        ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
+    for side in ('top', 'right'):
+        ax.spines[side].set_visible(False)
+
+
+def share_limits(metric_axes):
+    """Use the same axis ranges in all panels of each metric, so that they can be compared directly.
+
+    Args:
+        metric_axes: {metric: list of axes}.
+    """
+    for metric, axes in metric_axes.items():
+        axes_with_data = [ax for ax in axes if ax.lines] or axes
+        ylims = [ax.get_ylim() for ax in axes_with_data]
+        xlims = [ax.get_xlim() for ax in axes_with_data]
+        for ax in axes:
+            ax.set_xlim(min(lo for lo, _ in xlims), max(hi for _, hi in xlims))
+            if metric == SUCCESS:
+                ax.set_ylim(-0.03, 1.03)
+            else:
+                ax.set_ylim(min(lo for lo, _ in ylims), max(hi for _, hi in ylims))
 
 
 def add_heading(fig, spec, text, **kwargs):
@@ -234,42 +422,15 @@ def add_separators(fig, cells, headings, num_cols):
         fig.add_artist(line)
 
 
-def get_columns(algorithm):
-    """Return the columns of the table as [(heading, {BC term: run group folders})].
-
-    For each curve, the first of the run group folders with data is used.
-    """
-    groups = algorithm['groups']
-    bc_terms = [bc_term for bc_term, _ in BC_TERMS]
-    combined = {bc_term: [groups['combined', bc_term]] for bc_term in bc_terms}
-    online = {bc_term: [groups['online', bc_term]] for bc_term in bc_terms}
-    if not FLAGS.warmups:
-        return [
-            ('Retaining offline data during finetuning', combined),
-            ('No offline data during finetuning', online),
-        ]
-
-    def get_warmup_groups(warmup):
-        return {bc_term: [algorithm['warmup_group'].format(bc=bc_term, warmup=warmup)] for bc_term in bc_terms}
-
-    control = get_warmup_groups(0)
-    if algorithm['control_fallback']:
-        control = {bc_term: control[bc_term] + online[bc_term] for bc_term in bc_terms}
-    return [
-        ('Retaining offline data,\nno warmup', combined),
-        ('No offline data,\nno warmup', control),
-        *[(f'No offline data,\n{warmup}k warmup steps', get_warmup_groups(warmup)) for warmup in FLAGS.warmups],
-    ]
-
-
-def add_legend(fig, algorithm, env, plotted):
-    """Add the legend for one environment, with one row per color family: its coefficient range, then its curves.
+def add_full_legend(fig, algorithm, env, plotted):
+    """Add the legend of the full table for one environment, with one row per color family: its coefficient range,
+    then its curves.
 
     The row for LARGE_ALPHAS is left out if none of them is in `plotted`, the set of plotted alphas.
     """
-    rows = [(f'{algorithm["alpha_label"]}$\leq${ALPHAS[-1]}', env, ALPHAS)]
+    rows = [(f'{algorithm["alpha_label"]}$\\leq${ALPHAS[-1]}', env, ALPHAS)]
     if env in LARGE_ALPHA_ENV_COLORS and any(alpha in plotted for alpha in LARGE_ALPHAS):
-        rows.append((f'{algorithm["alpha_label"]}$\geq${LARGE_ALPHAS[0]}', env, LARGE_ALPHAS))
+        rows.append((f'{algorithm["alpha_label"]}$\\geq${LARGE_ALPHAS[0]}', env, LARGE_ALPHAS))
     # The legend is filled column by column.
     handles = [Line2D([], [], linestyle='none') for _ in rows]
     labels = [name for name, _, _ in rows]
@@ -295,10 +456,20 @@ def add_legend(fig, algorithm, env, plotted):
         text.set_fontweight('bold')
 
 
-def plot_figure(name, env):
-    """Plot the figure of one algorithm (key of ALGORITHMS) in one environment (key of ENV_COLORS)."""
+def finish_figure(fig, algorithm, env, filename):
+    """Add the title (unless --notitle) and save the figure to --out_dir as `filename`, in the format of --format."""
+    if FLAGS.title:
+        fig.suptitle(f'{algorithm["title"]}: {env}', fontsize=36, fontweight='bold')
+    out_path = os.path.join(FLAGS.out_dir, f'{filename}.{FLAGS.format}')
+    # Fit the page to the contents with a small margin, so that the title is not cut off.
+    fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.1)
+    plt.close(fig)
+    print(f'Saved {out_path}')
+
+
+def plot_full_figure(name, env):
+    """Plot the full table of one algorithm (key of ALGORITHMS) in one environment (key of ENV_COLORS)."""
     algorithm = ALGORITHMS[name]
-    env_colors = {alpha: color for (color_env, alpha), color in COLORS.items() if color_env == env}
     columns = get_columns(algorithm)
     # The panels of a cell are side by side, or stacked if there are more than two columns (to limit the figure's width).
     stacked = len(columns) > 2
@@ -323,8 +494,8 @@ def plot_figure(name, env):
     first_cols = [1 + (1 + panel_cols) * c for c in range(len(columns))]
     first_rows = [2, 3 + panel_rows]
     headings = []
-    for (heading, _), col in zip(columns, first_cols):
-        headings.append(add_heading(fig, grid[1, col : col + panel_cols], heading))
+    for column, col in zip(columns, first_cols):
+        headings.append(add_heading(fig, grid[1, col : col + panel_cols], column.heading))
     for (_, heading), row in zip(BC_TERMS, first_rows):
         headings.append(add_heading(fig, grid[row : row + panel_rows, 0], heading, rotation=90))
 
@@ -332,68 +503,96 @@ def plot_figure(name, env):
     cells = {}
     plotted = set()
     for r, (bc_term, _) in enumerate(BC_TERMS):
-        for c, (heading, groups) in enumerate(columns):
-            cell_name = f'{heading} / {bc_term}'.replace('\n', ' ')
+        for c, column in enumerate(columns):
+            cell_name = f'{column.heading} / {bc_term}'.replace('\n', ' ')
             for m, (metric, ylabel) in enumerate(METRICS):
                 panel_row, panel_col = (m, 0) if stacked else (0, m)
                 ax = fig.add_subplot(grid[first_rows[r] + panel_row, first_cols[c] + panel_col])
                 metric_axes[metric].append(ax)
                 cells.setdefault((r, c), []).append(ax)
                 offline_steps = None
-                for alpha, color in env_colors.items():
-                    for group in groups[bc_term]:
-                        group_dir = os.path.join(FLAGS.sweeps_dir, f'{group}_{env}_a{alpha}_g{DISCOUNT}')
-                        steps, values, group_offline_steps = load_run_group(group_dir, metric)
-                        if steps is not None:
-                            break
-                    else:
+                for alpha in get_env_alphas(env):
+                    curve = load_curve(column.groups[bc_term], env, alpha, metric)
+                    if curve is None:
                         if m == 0:
                             print(f'  [missing] {cell_name} / a{alpha}')
                         continue
                     plotted.add(alpha)
-                    offline_steps = offline_steps or group_offline_steps
-                    if len(values) > 1:
-                        ax.fill_between(steps, values.min(0), values.max(0), color=color, alpha=0.15, linewidth=0)
-                    ax.plot(steps, values.mean(0), color=color, linewidth=2.75)
+                    offline_steps = offline_steps or curve.offline_steps
+                    plot_curve(ax, curve, color=COLORS[env, alpha])
                     print(
-                        f'  {cell_name} / a{alpha} / {metric}: {len(values)} seed(s), '
-                        f'last step {steps[-1]}, final {values.mean(0)[-1]:.3f}'
+                        f'  {cell_name} / a{alpha} / {metric}: {len(curve.values)} seed(s), '
+                        f'last step {curve.steps[-1]}, final {curve.mean[-1]:.3f}'
                     )
                 # With stacked panels, only the first column has y axis labels, since all columns have the same axes.
-                if not stacked or c == 0:
-                    ax.set_ylabel(ylabel, labelpad=6)
-                if r == len(BC_TERMS) - 1 and panel_row == panel_rows - 1:
-                    ax.set_xlabel('Steps')
-                ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(500_000))
-                ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f'{x / 1e6:g}M' if x else '0'))
-                if offline_steps:
-                    ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
-                for side in ('top', 'right'):
-                    ax.spines[side].set_visible(False)
+                style_axis(
+                    ax,
+                    offline_steps,
+                    ylabel=ylabel if not stacked or c == 0 else None,
+                    xlabel='Steps' if r == len(BC_TERMS) - 1 and panel_row == panel_rows - 1 else None,
+                )
 
-    # Use the same axis ranges in all cells, so that they can be compared directly.
-    for metric, axes in metric_axes.items():
-        axes_with_data = [ax for ax in axes if ax.lines] or axes
-        ylims = [ax.get_ylim() for ax in axes_with_data]
-        xlims = [ax.get_xlim() for ax in axes_with_data]
-        for ax in axes:
-            ax.set_xlim(min(lo for lo, _ in xlims), max(hi for _, hi in xlims))
-            if metric == 'evaluation/success':
-                ax.set_ylim(-0.03, 1.03)
-            else:
-                ax.set_ylim(min(lo for lo, _ in ylims), max(hi for _, hi in ylims))
-
-    if FLAGS.title:
-        fig.suptitle(f'{algorithm["title"]}: {env}', fontsize=36, fontweight='bold')
+    share_limits(metric_axes)
     if FLAGS.legend:
-        add_legend(fig, algorithm, env, plotted)
+        add_full_legend(fig, algorithm, env, plotted)
     add_separators(fig, cells, headings, len(columns))
+    finish_figure(fig, algorithm, env, f'{name}_{env}{"_warmup" if FLAGS.warmups else ""}')
 
-    out_path = os.path.join(FLAGS.out_dir, f'{name}_{env}{"_warmup" if FLAGS.warmups else ""}.{FLAGS.format}')
-    # Fit the page to the contents with a small margin, so that the title is not cut off.
-    fig.savefig(out_path, dpi=200, bbox_inches='tight', pad_inches=0.1)
-    plt.close(fig)
-    print(f'Saved {out_path}')
+
+def get_column_styles(columns, env):
+    """Return the line style of each column in the best_per_warmup figure, as a list of plot() keyword arguments.
+
+    The warmups (including no warmup) are shades of the environment's color family, from light (fewest steps) to dark
+    (most steps). Retaining offline data is a dashed gray line.
+    """
+    warmups = sorted(column.warmup for column in columns if column.warmup is not None)
+    cmap = LinearSegmentedColormap.from_list(env, ENV_COLORS[env])
+    shades = {warmup: to_hex(cmap(x)) for warmup, x in zip(warmups, np.linspace(0, 1, len(warmups)))}
+    return [
+        dict(color='#6b6b6b', linestyle='--') if column.warmup is None else dict(color=shades[column.warmup])
+        for column in columns
+    ]
+
+
+def plot_best_figure(name, env):
+    """Plot, for one algorithm (key of ALGORITHMS) in one environment (key of ENV_COLORS), the best BC coefficient of
+    each column of the full table (by online success AUC; see select_best_alphas) as one curve.
+
+    The rows are the BC terms and the columns the metrics. Each row has its own legend, with the selected coefficients.
+    """
+    algorithm = ALGORITHMS[name]
+    columns = get_columns(algorithm)
+    styles = get_column_styles(columns, env)
+    fig = plt.figure(figsize=(6.5 * len(METRICS) + 7.5, 5.0 * len(BC_TERMS) + 1.5), constrained_layout=True)
+    grid = fig.add_gridspec(len(BC_TERMS), 1 + len(METRICS), width_ratios=[0.12] + [1] * len(METRICS))
+
+    metric_axes = {metric: [] for metric, _ in METRICS}
+    for r, (bc_term, heading) in enumerate(BC_TERMS):
+        add_heading(fig, grid[r, 0], heading, rotation=90)
+        selections = select_best_alphas(columns, env, bc_term)
+        for m, (metric, ylabel) in enumerate(METRICS):
+            ax = fig.add_subplot(grid[r, 1 + m])
+            metric_axes[metric].append(ax)
+            offline_steps = None
+            for column, style, selection in zip(columns, styles, selections):
+                if selection is None:
+                    continue
+                curve = selection['curves'][metric]
+                offline_steps = offline_steps or curve.offline_steps
+                label = f'{column.label} ({algorithm["alpha_label"]}={selection["alpha"]})'
+                plot_curve(ax, curve, label=label, **style)
+            style_axis(ax, offline_steps, ylabel=ylabel, xlabel='Steps' if r == len(BC_TERMS) - 1 else None)
+            if FLAGS.legend and m == len(METRICS) - 1 and ax.lines:
+                ax.legend(loc='center left', bbox_to_anchor=(1.03, 0.5), frameon=False, fontsize=17, handlelength=1.6)
+
+    share_limits(metric_axes)
+    finish_figure(fig, algorithm, env, f'{name}_{env}_best')
+
+
+PLOTTERS = {
+    'full': plot_full_figure,
+    'best_per_warmup': plot_best_figure,
+}
 
 
 def main(_):
@@ -410,8 +609,8 @@ def main(_):
     os.makedirs(FLAGS.out_dir, exist_ok=True)
     for name in FLAGS.algorithms:
         for env in FLAGS.envs:
-            print(f'Figure "{name}" / {env}:')
-            plot_figure(name, env)
+            print(f'Figure "{name}" / {env} ({FLAGS.details}):')
+            PLOTTERS[FLAGS.details](name, env)
 
 
 if __name__ == '__main__':
