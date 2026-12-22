@@ -51,7 +51,9 @@ flags.DEFINE_list(
     'Environments to plot, one figure each (keys of ENV_COLORS).',
 )
 flags.DEFINE_list(
-    'warmups', ['5', '10', '20', '40'], 'Warmup steps (in thousands) with their own column (--warmups= for none).'
+    'warmups',
+    ['5', '10', '20', '40', '80', '160', '320', '640'],
+    'Warmup steps (in thousands) with their own column (--warmups= for none).',
 )
 flags.DEFINE_bool('legend', True, 'Whether to show the legend (--nolegend to remove it).')
 flags.DEFINE_bool(
