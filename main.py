@@ -153,8 +153,8 @@ def update_agent(agent, batch, config, i, bc_batch=None, critic_batch=None, dyna
     if config['agent_name'] in FQL_AGENTS:
         logging.info(f'Update step {i}')
         return agent.update(batch, bc_batch=bc_batch, critic_batch=critic_batch, dynamics_batch=dynamics_batch)
-    if config['agent_name'] == 'rebrac':
-        # ReBRAC updates the actor only every `actor_freq` steps.
+    if config['agent_name'] in ['rebrac', 'td3']:
+        # ReBRAC and TD3 update the actor only every `actor_freq` steps.
         return agent.update(batch, full_update=(i % config['actor_freq'] == 0))
     return agent.update(batch)
 
