@@ -80,6 +80,23 @@ class CsvLogger:
             self.file.write(','.join([str(filtered_row.get(k, '')) for k in self.header]) + '\n')
         self.file.flush()
 
+    def prefill(self, src_path, max_step):
+        """Start this log with the header and the rows with step <= `max_step` of another CSV log, `src_path`.
+
+        Used when resuming from a checkpoint, so that the new log also covers the steps before it. Later rows use the
+        header of `src_path`. Returns the steps of the copied rows.
+        """
+        with open(src_path, 'r') as f:
+            lines = f.read().splitlines()
+        header = lines[0].split(',')
+        assert header[-1] == 'step', f'The last column of {src_path} is not the step.'
+        rows = [line for line in lines[1:] if line and int(line.rsplit(',', 1)[1]) <= max_step]
+        self.header = header
+        self.file = open(self.path, 'w')
+        self.file.write('\n'.join([lines[0], *rows]) + '\n')
+        self.file.flush()
+        return [int(line.rsplit(',', 1)[1]) for line in rows]
+
     def close(self):
         if self.file is not None:
             self.file.close()

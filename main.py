@@ -1,6 +1,7 @@
 import os
 import platform
 
+import glob
 import json
 import pickle
 import random
@@ -38,8 +39,13 @@ flags.DEFINE_string('save_dir', 'exp/', 'Save directory.')
 flags.DEFINE_string(
     'save_subdir', '', 'Subfolder of <save_dir>/<project>/ for the run group (e.g., the sweep name; empty: none).'
 )
-flags.DEFINE_string('restore_path', None, 'Restore path.')
-flags.DEFINE_integer('restore_epoch', None, 'Restore epoch.')
+flags.DEFINE_string(
+    'restore_path',
+    None,
+    'Run directory (or a glob matching exactly one) to resume from: training continues at step --restore_epoch + 1, and '
+    'the rows of its train.csv and eval.csv up to --restore_epoch are copied into this run\'s logs.',
+)
+flags.DEFINE_integer('restore_epoch', None, 'Step of the checkpoint to resume from (params_<restore_epoch>.pkl).')
 
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of offline steps.')
 flags.DEFINE_integer('online_steps', 0, 'Number of online steps.')
@@ -201,6 +207,87 @@ def get_anchor_idxs(dataset, fraction, unit, seed):
     return np.concatenate([np.arange(dataset.initial_locs[e], dataset.terminal_locs[e] + 1) for e in episodes])
 
 
+def run_eval(agent, i, eval_env, config, eval_logger, timer, use_planner):
+    """Evaluate the agent on `eval_env`, and log (and optionally save) the results at step `i`."""
+    with timer('eval'):
+        renders = []
+        eval_metrics = {}
+        eval_info, trajs, cur_renders = evaluate(
+            agent=agent,
+            env=eval_env,
+            config=config,
+            num_eval_episodes=FLAGS.eval_episodes,
+            num_video_episodes=FLAGS.video_episodes,
+            video_frame_skip=FLAGS.video_frame_skip,
+            use_planner=use_planner,
+        )
+        renders.extend(cur_renders)
+        for k, v in eval_info.items():
+            eval_metrics[f'evaluation/{k}'] = v
+
+        if FLAGS.video_episodes > 0:
+            video = get_wandb_video(renders=renders)
+            eval_metrics['video'] = video
+
+        wandb.log(eval_metrics, step=i)
+        eval_logger.log(eval_metrics, step=i)
+
+        # Save evaluation trajectories and videos.
+        if FLAGS.save_eval_data:
+            eval_dir = os.path.join(FLAGS.save_dir, 'eval')
+            os.makedirs(eval_dir, exist_ok=True)
+            with open(os.path.join(eval_dir, f'trajs_{i}.pkl'), 'wb') as f:
+                pickle.dump(trajs, f)
+            # Use cur_renders, since get_wandb_video pads and adds borders to the entries of renders.
+            if len(cur_renders) > 0:
+                video_dir = os.path.join(eval_dir, f'videos_{i}')
+                os.makedirs(video_dir, exist_ok=True)
+                for j, render in enumerate(cur_renders):
+                    imageio.mimwrite(os.path.join(video_dir, f'episode_{j}.mp4'), render, fps=15, macro_block_size=1)
+
+
+def resume_from_checkpoint(agent, config, train_logger, eval_logger):
+    """Resume training from the checkpoint params_<--restore_epoch>.pkl of the run in --restore_path.
+
+    The run continues at the step after the checkpoint. Its logs start with the rows of the restored run's train.csv and
+    eval.csv up to the checkpoint, so that they cover the whole run, as if it had not been interrupted.
+
+    Returns:
+        The restored agent, the first step to train, and the steps of the eval.csv rows copied from the restored run.
+    """
+    epoch = FLAGS.restore_epoch
+    total_steps = FLAGS.offline_steps + FLAGS.online_steps
+    assert epoch is not None, '--restore_path requires --restore_epoch.'
+    assert 0 < epoch < total_steps, f'--restore_epoch={epoch} leaves no steps to train out of {total_steps}.'
+
+    # Find the restored run's directory (--restore_path may be a glob).
+    run_dirs = glob.glob(FLAGS.restore_path)
+    assert len(run_dirs) == 1, f'--restore_path matches {len(run_dirs)} directories: {run_dirs}'
+    run_dir = run_dirs[0]
+
+    # Check that the restored run has the same environment, agent, and seed.
+    with open(os.path.join(run_dir, 'flags.json'), 'r') as f:
+        run_flags = json.load(f)
+    assert FLAGS.env_name == run_flags['env_name'], f'The restored run is on {run_flags["env_name"]}.'
+    assert config['agent_name'] == run_flags['agent']['agent_name'], (
+        f'The restored run is of {run_flags["agent"]["agent_name"]}.'
+    )
+    assert FLAGS.seed == run_flags['seed'], f'The restored run has seed {run_flags["seed"]}.'
+
+    # Restore the agent (networks, optimizer states, and RNG).
+    agent = restore_agent(agent, run_dir, epoch)
+
+    # Copy the logged rows up to the checkpoint.
+    copied_eval_steps = []
+    if os.path.exists(os.path.join(run_dir, 'train.csv')):
+        train_logger.prefill(os.path.join(run_dir, 'train.csv'), max_step=epoch)
+    if os.path.exists(os.path.join(run_dir, 'eval.csv')):
+        copied_eval_steps = eval_logger.prefill(os.path.join(run_dir, 'eval.csv'), max_step=epoch)
+
+    print(f'Resuming at step {epoch + 1} from {run_dir}.')
+    return agent, epoch + 1, copied_eval_steps
+
+
 def main(_):
     # Set up logger.
     exp_name = get_exp_name(FLAGS.seed)
@@ -291,23 +378,32 @@ def main(_):
     if FLAGS.eval_with_planner and FLAGS.eval_interval == 0:
         logging.warning('--eval_with_planner has no effect without evaluation during training (--eval_interval=0).')
 
-    # Restore agent.
-    if FLAGS.restore_path is not None:
-        agent = restore_agent(agent, FLAGS.restore_path, FLAGS.restore_epoch)
-
     # Train agent.
+    total_steps = FLAGS.offline_steps + FLAGS.online_steps
     train_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'train.csv'))
     eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval.csv'))
+
+    # Resume from a checkpoint, or start from scratch.
+    start = 1
+    restored_eval_steps = []
+    if FLAGS.restore_path is not None:
+        agent, start, restored_eval_steps = resume_from_checkpoint(agent, config, train_logger, eval_logger)
     first_time = time.time()
     last_time = time.time()
     # Wall-clock time of the main parts of training (logged as cumulative seconds and fractions of the total time).
     timer = Timer(['buffer_sample', 'update', 'act', 'env_reset', 'env_step', 'buffer_add', 'eval', 'log', 'save'])
 
+    if FLAGS.eval_interval != 0 and start > 1 and start - 1 not in restored_eval_steps:
+        # Evaluate the restored agent, which the restored run's eval.csv does not cover.
+        run_eval(agent, start - 1, eval_env, config, eval_logger, timer, eval_with_planner)
+
     step = 0
     done = True
     expl_metrics = dict()
     online_rng = jax.random.PRNGKey(FLAGS.seed)
-    for i in tqdm.tqdm(range(1, FLAGS.offline_steps + FLAGS.online_steps + 1), smoothing=0.1, dynamic_ncols=True):
+    for i in tqdm.tqdm(
+        range(start, total_steps + 1), initial=start - 1, total=total_steps, smoothing=0.1, dynamic_ncols=True
+    ):
         if i <= FLAGS.offline_steps:
             # Offline RL.
             with timer('buffer_sample'):
@@ -319,7 +415,8 @@ def main(_):
                     jax.block_until_ready(update_info)
         else:
             # Online fine-tuning.
-            if i == FLAGS.offline_steps + 1:
+            if i == max(start, FLAGS.offline_steps + 1):
+                # First online step of this run (also when resuming from a checkpoint saved during fine-tuning).
                 online_overrides = {}
                 if config.get('online_alpha') is not None:
                     online_overrides['alpha'] = config['online_alpha']
@@ -453,41 +550,7 @@ def main(_):
 
         # Evaluate agent.
         if FLAGS.eval_interval != 0 and (i == 1 or i % FLAGS.eval_interval == 0):
-            with timer('eval'):
-                renders = []
-                eval_metrics = {}
-                eval_info, trajs, cur_renders = evaluate(
-                    agent=agent,
-                    env=eval_env,
-                    config=config,
-                    num_eval_episodes=FLAGS.eval_episodes,
-                    num_video_episodes=FLAGS.video_episodes,
-                    video_frame_skip=FLAGS.video_frame_skip,
-                    use_planner=eval_with_planner,
-                )
-                renders.extend(cur_renders)
-                for k, v in eval_info.items():
-                    eval_metrics[f'evaluation/{k}'] = v
-
-                if FLAGS.video_episodes > 0:
-                    video = get_wandb_video(renders=renders)
-                    eval_metrics['video'] = video
-
-                wandb.log(eval_metrics, step=i)
-                eval_logger.log(eval_metrics, step=i)
-
-                # Save evaluation trajectories and videos.
-                if FLAGS.save_eval_data:
-                    eval_dir = os.path.join(FLAGS.save_dir, 'eval')
-                    os.makedirs(eval_dir, exist_ok=True)
-                    with open(os.path.join(eval_dir, f'trajs_{i}.pkl'), 'wb') as f:
-                        pickle.dump(trajs, f)
-                    # Use cur_renders, since get_wandb_video pads and adds borders to the entries of renders.
-                    if len(cur_renders) > 0:
-                        video_dir = os.path.join(eval_dir, f'videos_{i}')
-                        os.makedirs(video_dir, exist_ok=True)
-                        for j, render in enumerate(cur_renders):
-                            imageio.mimwrite(os.path.join(video_dir, f'episode_{j}.mp4'), render, fps=15, macro_block_size=1)
+            run_eval(agent, i, eval_env, config, eval_logger, timer, eval_with_planner)
 
         # Save agent.
         if i % FLAGS.save_interval == 0:
