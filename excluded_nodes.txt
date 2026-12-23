@@ -4,3 +4,4 @@ gpu2601  # Every job has failed immediately (exit code 0:53, no logs).
 gpu2201  # Every job failed on Dec 9, and on Dec 17 a job ran about 4x slower than on the other nodes.
 gpu1903  # IQL runs took about 3x longer than on the other nodes (Dec 15 and Dec 19), even with the node mostly idle.
 gpu1701  # GPU 0 fails to initialize CUDA (3 jobs failed on Dec 21, 'no supported devices found'); GPUs 1-2 worked.
+gpu1902  # 135 jobs failed immediately on Dec 23 (exit code 0:53, no logs); jobs worked until Dec 22.
