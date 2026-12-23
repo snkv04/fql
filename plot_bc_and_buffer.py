@@ -119,7 +119,7 @@ ALGORITHMS = {
     ),
     'td3': dict(
         title='TD3 (+BC)',
-        alpha_label=r'$\alpha_{\mathrm{actor}}$',
+        alpha_label=r'$\alpha$',
         groups={
             ('combined', 'bc'): 'td3_combined_hp_sweep/combined_td3',
             ('combined', 'no-bc'): 'td3_combined_no-bc_hp_sweep/combined-no-bc_td3',

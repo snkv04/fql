@@ -16,9 +16,9 @@ from utils.networks import Actor, Value
 class TD3Agent(flax.struct.PyTreeNode):
     """Twin delayed deep deterministic policy gradient (TD3) agent, with an optional actor BC term.
 
-    It follows TD3 (Fujimoto et al., 2018), whose actor loss is -Q1(s, pi(s)), plus alpha_actor times the mean squared
+    It follows TD3 (Fujimoto et al., 2018), whose actor loss is -Q1(s, pi(s)), plus alpha times the mean squared
     error between pi(s) and the dataset action (averaged over the batch and the action dimensions, as in TD3+BC, but
-    without TD3+BC's Q normalization). With alpha_actor=0, it is plain TD3.
+    without TD3+BC's Q normalization). With alpha=0, it is plain TD3.
 
     Unlike ReBRAC, the critic and the actor have separate optimizers, so that the actor is not moved (by Adam's
     momentum) on the steps where it is not updated. Each update first updates the critic; every `actor_freq` updates,
@@ -67,7 +67,7 @@ class TD3Agent(flax.struct.PyTreeNode):
 
         # BC loss: MSE averaged over the batch and the action dimensions.
         mse = jnp.square(actions - batch['actions']).mean()
-        bc_loss = self.config['alpha_actor'] * mse
+        bc_loss = self.config['alpha'] * mse
 
         total_loss = q_loss + bc_loss
 
@@ -223,8 +223,8 @@ def get_config():
             tau=0.005,  # Target network update rate.
             tanh_squash=True,  # Whether to squash actions with tanh.
             actor_fc_scale=0.01,  # Final layer initialization scale for actor.
-            alpha_actor=0.0,  # Actor BC coefficient (0: plain TD3).
-            online_alpha_actor=ml_collections.config_dict.placeholder(float),  # alpha_actor during online fine-tuning (None: use alpha_actor).
+            alpha=0.0,  # Actor BC coefficient (0: plain TD3).
+            online_alpha=ml_collections.config_dict.placeholder(float),  # alpha during online fine-tuning (None: use alpha).
             actor_freq=2,  # Actor (and target network) update frequency.
             actor_noise=0.2,  # Std of the target policy smoothing noise, and of the collection noise at temperature 1.
             actor_noise_clip=0.5,  # Clipping threshold of the target policy smoothing and collection noise.
