@@ -16,14 +16,28 @@ from utils.networks import Actor, Value
 class TD3Agent(flax.struct.PyTreeNode):
     """Twin delayed deep deterministic policy gradient (TD3) agent, with an optional actor BC term.
 
-    It follows TD3 (Fujimoto et al., 2018), whose actor loss is -Q1(s, pi(s)), plus alpha times the mean squared
-    error between pi(s) and the dataset action (averaged over the batch and the action dimensions, as in TD3+BC, but
-    without TD3+BC's Q normalization). With alpha=0, it is plain TD3.
+    The actor loss is that of TD3 (Fujimoto et al., 2018), -Q1(s, pi(s)), plus alpha times the mean squared error
+    between pi(s) and the dataset action, averaged over the batch and the action dimensions. With alpha=0, the update
+    rule is that of TD3.
 
-    Unlike ReBRAC, the critic and the actor have separate optimizers, so that the actor is not moved (by Adam's
-    momentum) on the steps where it is not updated. Each update first updates the critic; every `actor_freq` updates,
-    it then updates the actor against the updated critic, and then moves the target networks toward the updated
-    networks.
+    Differences from TD3+BC (Fujimoto & Gu, 2021):
+    - To recover TD3 with alpha=0 and keep the Q term identical with and without BC: the Q term is not normalized by the
+      mean of |Q|. The BC strength thus depends on the scale of the Q-values, so alpha should be tuned per environment.
+    - For consistency with ReBRAC and FQL: alpha multiplies the BC term, not the Q term (higher alpha = more BC).
+    - For consistency with the other agents in this codebase: observations are not normalized.
+
+    Differences from both TD3 and TD3+BC, for consistency with the other agents in this codebase:
+    - The networks use GELU (not ReLU), critic layer normalization, a small initialization of the actor's final layer
+      (so that initial actions are close to 0), and by default 4 hidden layers of 512 units (not 2 of 256).
+    - By default, the agent is trained offline, then optionally online. Online, there is no initial random-action phase,
+      the exploration noise has a std of 0.2 and is clipped to [-0.5, 0.5] (not 0.1 and unclipped), and the BC term uses
+      the actions of the sampled buffer, which can include the agent's own past actions.
+
+    Differences from the update step of this codebase's ReBRAC (agents/rebrac.py):
+    - To keep Adam's momentum from moving the actor on steps that skip its update: the actor and critic have separate
+      optimizers.
+    - For consistency with the TD3 paper: the actor is updated against the updated critic, and the target networks are
+      moved toward the updated networks.
     """
 
     rng: Any
