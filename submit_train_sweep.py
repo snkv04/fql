@@ -9,7 +9,7 @@ includes the agent name: <run_group_prefix>_<agent>_<env>_a<alpha>_g<discount>.
 Examples:
     python submit_train_sweep.py --dry_run
     # IQL (AWR inverse temperature alpha), tuned on the default task of each environment as in the FQL paper.
-    python submit_train_sweep.py --agent=agents/iql.py --alphas=0.3,1,3,10 --discounts=0.99 \\
+    python submit_train_sweep.py --agent=agents/iql.py --alphas=0.3,1,3,10 --discounts=0.99 --extra_flags=--agent.actor_loss=awr \\
         --envs=cube-double-play-singletask-v0,antmaze-large-navigate-singletask-v0 --dry_run
 """
 

@@ -229,13 +229,13 @@ python main.py --env_name=relocate-expert-v1 --offline_steps=500000 --agent.q_ag
 
 ```bash
 # IQL on OGBench humanoidmaze-medium-navigate-singletask-v0
-python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --agent=agents/iql.py --agent.discount=0.995 --agent.alpha=10
+python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --agent=agents/iql.py --agent.actor_loss=awr --agent.discount=0.995 --agent.alpha=10
 # ReBRAC on OGBench humanoidmaze-medium-navigate-singletask-v0 
 python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --agent=agents/rebrac.py --agent.discount=0.995 --agent.alpha_actor=0.01 --agent.alpha_critic=0.01
 # IFQL on OGBench humanoidmaze-medium-navigate-singletask-v0
 python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --agent=agents/ifql.py --agent.discount=0.995 --agent.num_samples=32
 # IQL on OGBench visual-cube-single-play-singletask-task1-v0
-python main.py --env_name=visual-cube-single-play-singletask-task1-v0 --offline_steps=500000 --agent=agents/iql.py --agent.alpha=1 --agent.encoder=impala_small --p_aug=0.5 --frame_stack=3
+python main.py --env_name=visual-cube-single-play-singletask-task1-v0 --offline_steps=500000 --agent=agents/iql.py --agent.actor_loss=awr --agent.alpha=1 --agent.encoder=impala_small --p_aug=0.5 --frame_stack=3
 # ReBRAC on OGBench visual-cube-single-play-singletask-task1-v0
 python main.py --env_name=visual-cube-single-play-singletask-task1-v0 --offline_steps=500000 --agent=agents/rebrac.py --agent.alpha_actor=1 --agent.alpha_critic=0 --agent.encoder=impala_small --p_aug=0.5 --frame_stack=3
 # IFQL on OGBench visual-cube-single-play-singletask-task1-v0
@@ -283,7 +283,7 @@ python main.py --env_name=relocate-cloned-v1 --online_steps=1000000 --agent.q_ag
 
 ```bash
 # IQL on OGBench humanoidmaze-medium-navigate-singletask-v0
-python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --online_steps=1000000 --agent=agents/iql.py --agent.discount=0.995 --agent.alpha=10
+python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --online_steps=1000000 --agent=agents/iql.py --agent.actor_loss=awr --agent.discount=0.995 --agent.alpha=10
 # ReBRAC on OGBench humanoidmaze-medium-navigate-singletask-v0 
 python main.py --env_name=humanoidmaze-medium-navigate-singletask-v0 --online_steps=1000000 --agent=agents/rebrac.py --agent.discount=0.995 --agent.alpha_actor=0.01 --agent.alpha_critic=0.01
 # IFQL on OGBench humanoidmaze-medium-navigate-singletask-v0

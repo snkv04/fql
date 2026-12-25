@@ -252,7 +252,7 @@ def get_config():
             discount=0.99,  # Discount factor.
             tau=0.005,  # Target network update rate.
             expectile=0.9,  # IQL expectile.
-            actor_loss='awr',  # Actor loss type ('awr' or 'ddpgbc').
+            actor_loss='ddpgbc',  # Actor loss type ('awr' or 'ddpgbc').
             alpha=10.0,  # Temperature in AWR or BC coefficient in DDPG+BC.
             online_alpha=ml_collections.config_dict.placeholder(float),  # alpha during online fine-tuning (None: use alpha).
             const_std=True,  # Whether to use constant standard deviation for the actor.
