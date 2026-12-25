@@ -118,6 +118,12 @@ flags.DEFINE_float(
     'noise: 1 for IQL with const_std=True, and actor_noise for ReBRAC (whose target action noise is not affected). '
     'Unused by flow policies (e.g., FQL) and with --collect_with_planner.',
 )
+flags.DEFINE_float(
+    'warmup_collection_temperature',
+    None,
+    'Like --collection_temperature, but for the warmup steps (--warmup_steps) only. 0 collects the warmup data without '
+    'noise, as in evaluation (default: --collection_temperature).',
+)
 finetuning_buffer_names = ['offline', 'combined', 'online']
 flags.DEFINE_enum(
     'actor_finetuning_buffer',
@@ -307,6 +313,9 @@ def main(_):
         assert 'singletask' in FLAGS.env_name, 'Rendering is currently only supported for OGBench environments.'
     assert FLAGS.utd_ratio >= 1, 'UTD ratio must be a positive integer.'
     assert FLAGS.collection_temperature >= 0, 'Collection temperature must be nonnegative.'
+    if FLAGS.warmup_collection_temperature is None:
+        FLAGS.warmup_collection_temperature = FLAGS.collection_temperature
+    assert FLAGS.warmup_collection_temperature >= 0, 'Warmup collection temperature must be nonnegative.'
     assert FLAGS.warmup_steps >= 0, 'Warmup steps must be a nonnegative integer.'
     assert 0 < FLAGS.anchor_fraction <= 1, '--anchor_fraction must be in (0, 1].'
     if FLAGS.dynamics_finetuning_buffer is None:
@@ -442,13 +451,15 @@ def main(_):
                 with timer('env_reset'):
                     ob, _ = env.reset()
 
+            # Warm start: only collect data with the pre-trained policy for the first `warmup_steps` online steps.
+            in_warmup = i - FLAGS.offline_steps <= FLAGS.warmup_steps
+
             with timer('act'):
                 if collect_with_planner:
                     action = agent.plan_actions(ob, key)[0]
                 else:
-                    action = agent.sample_actions(
-                        observations=ob, temperature=FLAGS.collection_temperature, seed=key
-                    )
+                    temperature = FLAGS.warmup_collection_temperature if in_warmup else FLAGS.collection_temperature
+                    action = agent.sample_actions(observations=ob, temperature=temperature, seed=key)
                 action = np.array(action)  # Waits for the action, so that it is timed here.
 
             with timer('env_step'):
@@ -479,8 +490,6 @@ def main(_):
 
             step += 1
 
-            # Warm start: only collect data with the pre-trained policy for the first `warmup_steps` online steps.
-            in_warmup = i - FLAGS.offline_steps <= FLAGS.warmup_steps
             if in_warmup:
                 update_info = dict()
 

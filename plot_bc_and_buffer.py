@@ -19,6 +19,12 @@ column. The candidates of each column are its coefficients whose runs have finis
 return AUC. The rows are the BC terms, and the columns the metrics. These figures are named
 <algorithm>_<environment>_best.
 
+With --details=warmup_noise, each figure is the table of the warmup noise sweep (utils/warmup_noise_sweep.py): one column per number
+of warmup steps, all without offline data, with one curve per noise setting (noise throughout, only after warmup, or none)
+at a fixed BC coefficient. --warmups is ignored. These figures are named <algorithm>_<environment>_warmup_noise.
+With --noise_std=0.1, the noise has that std instead of 0.2, and the names end in _warmup_noise_std0.1. With
+--noise_std=0.1,0.2, there are curves for both stds, and the names end in _warmup_noise_std0.1-0.2.
+
 Read-only on the experiment data: it only opens eval.csv and flags.json files for reading, and writes figures to
 --out_dir only (which must be outside --sweeps_dir).
 
@@ -27,6 +33,8 @@ Usage:
     python plot_bc_and_buffer.py --warmups=
     python plot_bc_and_buffer.py --algorithms=rebrac --envs=cube-double-play-task2 --nolegend --notitle
     python plot_bc_and_buffer.py --details=best_per_warmup
+    python plot_bc_and_buffer.py --details=warmup_noise --algorithms=iql,td3
+    python plot_bc_and_buffer.py --details=warmup_noise --algorithms=iql,td3 --noise_std=0.1,0.2
 """
 
 import csv
@@ -47,6 +55,8 @@ from matplotlib.colors import LinearSegmentedColormap, to_hex
 from matplotlib.lines import Line2D
 from matplotlib.transforms import Bbox
 
+from utils import warmup_noise_sweep
+
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string('sweeps_dir', 'exp/fql/sweeps', 'Directory with one folder per sweep.')
@@ -66,9 +76,15 @@ flags.DEFINE_list(
 flags.DEFINE_enum(
     'details',
     'full',
-    ['full', 'best_per_warmup'],
+    ['full', 'best_per_warmup', 'warmup_noise'],
     'full: one curve per BC coefficient in each column of the table. best_per_warmup: one curve per column, for its BC '
-    'coefficient with the highest online success AUC.',
+    'coefficient with the highest online success AUC. warmup_noise: one curve per collection noise setting in each column.',
+)
+flags.DEFINE_list(
+    'noise_std',
+    [warmup_noise_sweep.DEFAULT_NOISE_STD],
+    'Std(s) of the collection noise in the --details=warmup_noise figures, each with its own curves (from '
+    'NOISE_STDS in utils/warmup_noise_sweep.py).',
 )
 flags.DEFINE_bool('legend', True, 'Whether to show the legend (--nolegend to remove it).')
 flags.DEFINE_bool(
@@ -126,7 +142,6 @@ ALGORITHMS = {
             ('online', 'bc'): 'td3_online_hp_sweep/online_td3',
             ('online', 'no-bc'): 'td3_online_no-bc_hp_sweep/online-no-bc_td3',
         },
-        # No warmup sweep has been run for TD3 yet; this is the name it would have, following ReBRAC's.
         warmup_group='td3_online_{bc}_wu{warmup}k/online_{bc}_wu{warmup}k_td3',
         control_fallback=True,
     ),
@@ -135,6 +150,15 @@ ALGORITHMS = {
 ALPHAS = ['0.003', '0.01', '0.03', '0.1', '0.3', '1', '3', '10']
 LARGE_ALPHAS = ['30', '100', '300', '1000', '3000', '10000']
 DISCOUNT = '0.99'
+
+# Noise setting of utils/warmup_noise_sweep.py -> (legend label, color).
+NOISE_STYLES = {
+    'all': ('Noise throughout', '#0072b2'),
+    'online': ('No noise during warmup, noise after', '#e69f00'),
+    'none': ('No noise', '#009e73'),
+}
+# Colors of the smaller noise stds in figures with several stds (the largest one has the colors of NOISE_STYLES).
+LIGHT_NOISE_COLORS = {'all': '#7cc4ee', 'online': '#f7d08a'}
 
 # Environment (name in the run group) -> its color family, from the smallest to the largest BC coefficient.
 ENV_COLORS = {
@@ -484,10 +508,18 @@ def finish_figure(fig, algorithm, env, filename):
     print(f'Saved {out_path}')
 
 
-def plot_full_figure(name, env):
-    """Plot the full table of one algorithm (key of ALGORITHMS) in one environment (key of ENV_COLORS)."""
-    algorithm = ALGORITHMS[name]
-    columns = get_columns(algorithm)
+def plot_table(algorithm, env, columns, get_curves, add_legend, filename):
+    """Plot a table with the BC terms as rows and `columns` as columns, and save it as `filename`.
+
+    Args:
+        algorithm: Value of ALGORITHMS.
+        env: Environment (key of ENV_COLORS).
+        columns: List of Column.
+        get_curves: Function of (column, BC term, metric) that returns the curves of a panel as a list of
+            (key, name, Curve or None if there is no data, plot() keyword arguments).
+        add_legend: Function of (figure, set of the plotted keys) that adds the legend.
+        filename: Name of the figure's file, without extension.
+    """
     # The panels of a cell are side by side, or stacked if there are more than two columns (to limit the figure's width).
     stacked = len(columns) > 2
     panel_rows, panel_cols = (len(METRICS), 1) if stacked else (1, len(METRICS))
@@ -528,17 +560,16 @@ def plot_full_figure(name, env):
                 metric_axes[metric].append(ax)
                 cells.setdefault((r, c), []).append(ax)
                 offline_steps = None
-                for alpha in get_env_alphas(env):
-                    curve = load_curve(column.groups[bc_term], env, alpha, metric)
+                for key, curve_name, curve, style in get_curves(column, bc_term, metric):
                     if curve is None:
                         if m == 0:
-                            print(f'  [missing] {cell_name} / a{alpha}')
+                            print(f'  [missing] {cell_name} / {curve_name}')
                         continue
-                    plotted.add(alpha)
+                    plotted.add(key)
                     offline_steps = offline_steps or curve.offline_steps
-                    plot_curve(ax, curve, color=COLORS[env, alpha])
+                    plot_curve(ax, curve, **style)
                     print(
-                        f'  {cell_name} / a{alpha} / {metric}: {len(curve.values)} seed(s), '
+                        f'  {cell_name} / {curve_name} / {metric}: {len(curve.values)} seed(s), '
                         f'last step {curve.steps[-1]}, final {curve.mean[-1]:.3f}'
                     )
                 # With stacked panels, only the first column has y axis labels, since all columns have the same axes.
@@ -551,9 +582,82 @@ def plot_full_figure(name, env):
 
     share_limits(metric_axes)
     if FLAGS.legend:
-        add_full_legend(fig, algorithm, env, plotted)
+        add_legend(fig, plotted)
     add_separators(fig, cells, headings, len(columns))
-    finish_figure(fig, algorithm, env, f'{name}_{env}{"_warmup" if FLAGS.warmups else ""}')
+    finish_figure(fig, algorithm, env, filename)
+
+
+def plot_full_figure(name, env):
+    """Plot the full table of one algorithm (key of ALGORITHMS) in one environment (key of ENV_COLORS)."""
+    algorithm = ALGORITHMS[name]
+
+    def get_curves(column, bc_term, metric):
+        return [
+            (
+                alpha,
+                f'a{alpha}',
+                load_curve(column.groups[bc_term], env, alpha, metric),
+                dict(color=COLORS[env, alpha]),
+            )
+            for alpha in get_env_alphas(env)
+        ]
+
+    plot_table(
+        algorithm,
+        env,
+        get_columns(algorithm),
+        get_curves,
+        lambda fig, plotted: add_full_legend(fig, algorithm, env, plotted),
+        f'{name}_{env}{"_warmup" if FLAGS.warmups else ""}',
+    )
+
+
+def plot_warmup_noise_figure(name, env):
+    """Plot the table of the warmup noise sweep of one algorithm in one environment (keys of
+    warmup_noise_sweep.CONFIGS)."""
+    if (name, env) not in warmup_noise_sweep.CONFIGS:
+        raise ValueError(f'The warmup noise sweep has no runs of {name} in {env}.')
+    alpha = warmup_noise_sweep.CONFIGS[name, env]['alpha']
+    # The groups depend on the noise setting too, so get_curves looks them up instead of using Column.groups.
+    columns = [
+        Column(f'{warmup}k warmup steps' if warmup else 'No warmup', f'{warmup}k warmup', {}, warmup)
+        for warmup in warmup_noise_sweep.WARMUPS
+    ]
+
+    stds = sorted(set(FLAGS.noise_std), key=float)
+    is_default_std = stds == [warmup_noise_sweep.DEFAULT_NOISE_STD]
+    # (noise setting, std) -> (legend label, color), from the largest to the smallest std of each setting.
+    styles = {}
+    for noise, (label, color) in NOISE_STYLES.items():
+        if noise == 'none':
+            styles[noise, stds[-1]] = (label, color)  # The same runs for all stds.
+            continue
+        for std in reversed(stds):
+            std_label = label if is_default_std else f'{label} (std {std})'
+            styles[noise, std] = (std_label, color if std == stds[-1] else LIGHT_NOISE_COLORS[noise])
+
+    def get_curves(column, bc_term, metric):
+        curves = []
+        for (noise, std), (label, color) in styles.items():
+            group = warmup_noise_sweep.get_group(name, bc_term, noise, column.warmup, std)
+            style = dict(color=color)
+            if column.warmup == 0 and noise == 'online':
+                style['linestyle'] = (0, (3, 3))  # The same runs as with noise throughout, so keep both visible.
+            curves.append(((noise, std), label, load_curve([group], env, alpha, metric), style))
+        return curves
+
+    def add_legend(fig, plotted):
+        plotted_styles = [style for key, style in styles.items() if key in plotted]
+        fig.legend(
+            [Line2D([], [], color=color, linewidth=5) for _, color in plotted_styles],
+            [label for label, _ in plotted_styles],
+            loc='outside lower center',
+            ncol=max(len(plotted_styles), 1),
+            frameon=False,
+        )
+
+    std_suffix = '' if is_default_std else f'_std{"-".join(stds)}'
+    plot_table(ALGORITHMS[name], env, columns, get_curves, add_legend, f'{name}_{env}_warmup_noise{std_suffix}')
 
 
 def get_column_styles(columns, env):
@@ -609,6 +713,7 @@ def plot_best_figure(name, env):
 PLOTTERS = {
     'full': plot_full_figure,
     'best_per_warmup': plot_best_figure,
+    'warmup_noise': plot_warmup_noise_figure,
 }
 
 
@@ -623,6 +728,8 @@ def main(_):
     for env in FLAGS.envs:
         if env not in ENV_COLORS:
             raise ValueError(f'Unknown environment {env} (available: {", ".join(ENV_COLORS)}).')
+    if not FLAGS.noise_std or not set(FLAGS.noise_std) <= set(warmup_noise_sweep.NOISE_STDS):
+        raise ValueError(f'--noise_std must be among {", ".join(warmup_noise_sweep.NOISE_STDS)}.')
     os.makedirs(FLAGS.out_dir, exist_ok=True)
     for name in FLAGS.algorithms:
         for env in FLAGS.envs:

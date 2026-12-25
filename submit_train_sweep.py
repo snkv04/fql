@@ -69,6 +69,12 @@ flags.DEFINE_string(
     'Name of the sweep: folder of the generated scripts (slurm_scripts/generated/<sweep_name>/) and of the runs '
     '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
 )
+flags.DEFINE_string(
+    'script_tag',
+    '',
+    'Extra part of the script (and Slurm job) names, needed if several calls with different --run_group_prefix or '
+    '--extra_flags share a --sweep_name (empty: none).',
+)
 flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without submitting them with sbatch.')
 flags.DEFINE_bool(
     'force',
@@ -148,7 +154,8 @@ def main(_):
         agent_tag = '' if agent_name == DEFAULT_AGENT_NAME else f'_{agent_name}'
         run_group = f'{FLAGS.run_group_prefix}{agent_tag}_{env_tag}_a{alpha}_g{discount}'
         # The script name is also the Slurm job name, so it includes the sweep name to tell sweeps apart in the queue.
-        script_name = f'train_{FLAGS.sweep_name}_{agent_name}_{env_tag}_a{alpha}_g{discount}_sd{seed}.sh'
+        script_tag = f'_{FLAGS.script_tag}' if FLAGS.script_tag else ''
+        script_name = f'train_{FLAGS.sweep_name}{script_tag}_{agent_name}_{env_tag}_a{alpha}_g{discount}_sd{seed}.sh'
         script_path = os.path.join(script_dir, script_name)
 
         # Skip jobs that already completed or are pending or running (unless --force).
