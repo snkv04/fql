@@ -1,20 +1,28 @@
 """Plot evaluation success rate and episode return over training for the freeze-and-buffer sweep ablations.
 
-Makes four figures: the planning ablation (default planner vs. no planning vs. no rollouts) and the freezing
-ablation (default planner vs. each frozen subset of networks), each with the combined fine-tuning buffer (offline
-dataset + online data) and with online data only. The online-only figures also show the combined buffer's default
-planner as a grey dashed reference curve. Each row of environments in ENV_ROWS becomes two rows of panels: success
-rate above and episode return below, one panel per environment (side by side), with training steps on the x axis and
-one curve per sweep arm. If an arm has several seeds, the curve is their mean and the shaded band spans their min and
-max. The last panel of each row averages the environment's tasks: each seed's curve is its mean over the tasks (at the
-evaluation steps that all tasks share), and the curve and band are then taken over seeds as in the other panels.
+Makes four figures per agent (fql_plan, iql_plan, and td3_plan) of the runs of submit_freeze_and_buffer_sweep.py: the
+planning ablation (default planner vs. no planning vs. no rollouts, for fql_plan also with a frozen BC prior) and the
+freezing ablation (default planner vs. each frozen subset of networks), each with the combined fine-tuning buffer
+(offline dataset + online data) and with online data only. The online-only figures also show the combined buffer's
+default planner as a grey dotted reference curve.
+
+By default, each figure has one panel per environment (side by side) with its default task. With --tasks=all, each
+environment has a row with its 5 tasks and their average. Each row becomes two rows of panels: success rate above and
+episode return below, with training steps on the x axis and one curve per sweep arm. If an arm has several seeds, the
+curve is their mean and the shaded band spans their min and max. In the panel that averages the tasks, each seed's curve
+is its mean over the tasks (at the evaluation steps that all tasks share), and the curve and band are then taken over
+seeds as in the other panels; it stays empty until all tasks have runs.
+
+The dashed vertical line is the start of online fine-tuning, and the thin dotted one the end of the warm start (if any).
+Arms that act in the same way share their offline evaluations, so their curves are the same until the dashed line. Arms
+without data are skipped, so the figures can be made while the sweep is running.
 
 Read-only on the experiment data: it only opens eval.csv and flags.json files for reading, and writes figures to
---out_dir only (which must be outside --sweep_dir).
+<out_dir>/<agent>/ only (which must be outside --sweep_dir).
 
 Usage:
     python plot_ablations.py
-    python plot_ablations.py --out_dir=figures/ablations --format=pdf
+    python plot_ablations.py --agents=iql_plan,td3_plan --tasks=all --format=png
 """
 
 import csv
@@ -32,10 +40,19 @@ from absl import app, flags
 FLAGS = flags.FLAGS
 
 flags.DEFINE_string(
-    'sweep_dir', 'exp/fql/sweeps/freeze_and_buffer_sweep', 'Sweep directory with one folder per run group.'
+    'sweep_dir', 'exp/fql/sweeps/freeze_and_buffer_shared_sweep', 'Sweep directory with one folder per run group.'
+)
+flags.DEFINE_list('agents', ['fql_plan', 'iql_plan', 'td3_plan'], 'Agents to plot (keys of ENVS).')
+flags.DEFINE_enum(
+    'tasks',
+    'default',
+    ['default', 'all'],
+    "Whether to plot only each environment's default task, or all 5 tasks and their average (<figure>_all-tasks).",
 )
 flags.DEFINE_string('run_group_prefix', 'freeze-buffer', 'Prefix of the run group folders.')
-flags.DEFINE_string('out_dir', 'figures/ablations', 'Directory to write the figures to (outside --sweep_dir).')
+flags.DEFINE_string(
+    'out_dir', 'figures/ablations_shared', 'Directory with one folder of figures per agent (outside --sweep_dir).'
+)
 flags.DEFINE_string('format', 'pdf', 'Figure file format (png, pdf, svg).')
 
 # Metrics plotted for every row of environments, top to bottom: (eval.csv column, y axis label).
@@ -44,54 +61,113 @@ METRICS = [
     ('evaluation/episode.return', 'Episode return'),
 ]
 
-# One row of panels per list: (env name in the run group, panel title). Shorter rows are centered. For an
-# (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py
-# (as of commit 842131b), the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
-# than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
-# A panel whose env name is a tuple of env names averages them (see load_task_average).
-def env_row(env_prefix, suffix):
-    """Return a row with the panels of the environment's 5 tasks and a last panel with their average."""
-    tasks = [(f'{env_prefix}-task{t}{suffix}', f'{env_prefix}-task{t}') for t in range(1, 6)]
-    return tasks + [(tuple(env for env, _ in tasks), f'{env_prefix}-all_tasks')]
+# Agent -> environments, as (name without the task, default task, hyperparameters in the run group), as in CONFIGS of
+# submit_freeze_and_buffer_sweep.py. For online steps other than 1M, the hyperparameters end with them (e.g.,
+# '_a300_g0.99_3mon').
+ENVS = {
+    'fql_plan': [('antmaze-large-navigate', 1, '_a10_g0.995'), ('cube-double-play', 2, '_a1000_g0.995')],
+    'iql_plan': [('antmaze-large-navigate', 1, '_a0.03_g0.99'), ('cube-double-play', 2, '_a0.3_g0.99')],
+    'td3_plan': [('antmaze-large-navigate', 1, '_a3_g0.99'), ('cube-double-play', 2, '_a100_g0.99')],
+}
 
 
-ENV_ROWS = [
-    env_row('cube-double-play', '_a1000_g0.995'),
-    env_row('antmaze-large-navigate', '_a10_g0.995'),
+def get_env_rows(agent):
+    """Return the rows of panels, each a list of (env name in the run group, panel title).
+
+    A panel whose env name is a tuple of env names averages them (see load_task_average).
+    """
+
+    def panel(env, task, hparams):
+        return f'{agent}_{env}-task{task}{hparams}', f'{env}-task{task}'
+
+    if FLAGS.tasks == 'default':
+        return [[panel(env, task, hparams) for env, task, hparams in ENVS[agent]]]
+    rows = []
+    for env, _, hparams in ENVS[agent]:
+        tasks = [panel(env, task, hparams) for task in range(1, 6)]
+        rows.append([*tasks, (tuple(name for name, _ in tasks), f'{env}-all_tasks')])
+    return rows
+
+
+def solid(color):
+    return dict(color=color, linestyle='-')
+
+
+def dashed(color):
+    return dict(color=color, linestyle=(0, (4, 1.5)))
+
+
+# Each condition has the same color in all figures of its ablation, for all agents. The colors were checked for color
+# vision deficiencies.
+BLUE, ORANGE, GREEN, YELLOW = '#257de0', '#f47230', '#00b894', '#f2a600'
+PINK, DARK_GREEN, INDIGO, RED = '#ee7fac', '#008a17', '#4b3bb0', '#d62839'
+
+# Curves of each ablation: (label, arm suffix after the buffer name, plot style).
+PLANNING = [
+    ('Default planner (H=10, N=32)', '', solid(BLUE)),
+    ('No planning (H=0, N=1)', '_no-plan', solid(ORANGE)),
+    ('No rollouts (H=0, N=32)', '_no-rollout', solid(GREEN)),
 ]
+# The color is the way of acting, and dashed curves have a frozen BC prior.
+PLANNING_FROZEN_BC = [
+    ('Default planner, frozen BC', '_frz-bc', dashed(BLUE)),
+    ('No planning, frozen BC', '_no-plan_frz-bc', dashed(ORANGE)),
+    ('No rollouts, frozen BC', '_no-rollout_frz-bc', dashed(GREEN)),
+]
+NOTHING_FROZEN = ('Nothing frozen', '', solid(BLUE))
+FROZEN_ACTOR = ('Frozen actor', '_frz-actor', solid(GREEN))
+FROZEN_CRITIC = ('Frozen critic', '_frz-critic', solid(YELLOW))
+FROZEN_DYNAMICS = ('Frozen dynamics', '_frz-dyn', solid(PINK))
 
-# Fixed categorical order (validated palette): slot 1 is always the default planner.
-COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17']
 
-# Curves of each ablation: (label, arm suffix after the buffer name). Colors follow list order, so a condition has the
-# same color in the combined and online-only figures, and the default planner (listed first) is always slot 1.
+def only_dynamics(suffix):
+    """Return the curve of the arm that freezes everything but the dynamics model."""
+    return ('All frozen but dynamics', suffix, solid(INDIGO))
+
+
+# Agent -> ablation name -> curves. The freezing ablation has all arms that act with the default planner.
 ABLATIONS = {
-    'planning': [
-        ('Default planner (H=10, N=32)', ''),
-        ('No planning (H=0, N=1)', '_no-plan'),
-        ('No rollouts (H=0, N=32)', '_no-rollout'),
-    ],
-    'freezing': [
-        ('Nothing frozen', ''),
-        ('Frozen BC prior', '_frz-bc'),
-        ('Frozen actor', '_frz-actor'),
-        ('Frozen critic', '_frz-critic'),
-        ('Frozen dynamics', '_frz-dyn'),
-        ('Frozen BC prior + dynamics', '_frz-bc-dyn'),
-    ],
+    'fql_plan': {
+        'planning': [curve for pair in zip(PLANNING, PLANNING_FROZEN_BC) for curve in pair],
+        'freezing': [
+            NOTHING_FROZEN,
+            ('Frozen BC prior', '_frz-bc', solid(ORANGE)),
+            FROZEN_ACTOR,
+            FROZEN_CRITIC,
+            FROZEN_DYNAMICS,
+            ('Frozen BC prior + dynamics', '_frz-bc-dyn', solid(DARK_GREEN)),
+            only_dynamics('_frz-fql'),
+        ],
+    },
+    'iql_plan': {
+        'planning': PLANNING,
+        'freezing': [
+            NOTHING_FROZEN,
+            FROZEN_ACTOR,
+            FROZEN_CRITIC,
+            ('Frozen V', '_frz-v', solid(RED)),
+            FROZEN_DYNAMICS,
+            only_dynamics('_frz-iql'),
+        ],
+    },
+    'td3_plan': {
+        'planning': PLANNING,
+        'freezing': [NOTHING_FROZEN, FROZEN_ACTOR, FROZEN_CRITIC, FROZEN_DYNAMICS, only_dynamics('_frz-td3bc')],
+    },
 }
-# Reference curve of the online-only figures: the combined buffer's default planner (grey and dashed, without a band).
-REFERENCE = ('Default planner, offline + online data', 'combined', dict(color='#666666', linestyle=(0, (6, 3))))
+# Reference curve of the online-only figures: the combined buffer's default planner (grey and dotted, without a band).
+REFERENCE = ('Default planner, offline + online data', 'combined', dict(color='#666666', linestyle=(0, (1, 1.5))))
 
-# Figure name -> curves: (label, sweep arm, plot style).
-FIGURES = {
-    f'{buffer}_{ablation}': [
-        (label, f'{buffer}{suffix}', dict(color=COLORS[i], linestyle='-')) for i, (label, suffix) in enumerate(curves)
-    ]
-    + ([REFERENCE] if buffer == 'online' else [])
-    for buffer in ['combined', 'online']
-    for ablation, curves in ABLATIONS.items()
-}
+
+def get_figures(agent):
+    """Return {figure name: curves}, where the curves are (label, sweep arm, plot style)."""
+    return {
+        f'{buffer}_{ablation}': [(label, f'{buffer}{suffix}', style) for label, suffix, style in curves]
+        + ([REFERENCE] if buffer == 'online' else [])
+        for buffer in ['combined', 'online']
+        for ablation, curves in ABLATIONS[agent].items()
+    }
+
 
 # All text, axis lines, ticks, and the offline/online divider in black.
 plt.rcParams.update(
@@ -116,7 +192,8 @@ plt.rcParams.update(
 
 
 def load_seed_curves(env, arm, metric):
-    """Return ({seed: {step: metric value}}, offline_steps) for one run group.
+    """Return ({seed: {step: metric value}}, phases) for one run group, where phases is (offline steps, warm start steps)
+    or None if there are no runs.
 
     Runs without an eval.csv (crashed or requeued jobs) are skipped. Run folders end with _sd<seed> (see get_exp_name in
     utils/log_utils.py). If a seed has several runs, the latest one (by folder name, which starts with its start time)
@@ -124,7 +201,7 @@ def load_seed_curves(env, arm, metric):
     """
     group_dir = os.path.join(FLAGS.sweep_dir, f'{FLAGS.run_group_prefix}_{env}_{arm}')
     curves = {}
-    offline_steps = None
+    phases = None
     for eval_path in sorted(glob.glob(os.path.join(group_dir, '*', 'eval.csv'))):
         with open(eval_path, 'r', newline='') as f:
             rows = [r for r in csv.DictReader(f) if r.get(metric) not in (None, '')]
@@ -133,10 +210,11 @@ def load_seed_curves(env, arm, metric):
         seed = os.path.basename(os.path.dirname(eval_path)).rsplit('_sd', 1)[-1]
         curves[seed] = {int(float(r['step'])): float(r[metric]) for r in rows}
         flags_path = os.path.join(os.path.dirname(eval_path), 'flags.json')
-        if offline_steps is None and os.path.exists(flags_path):
+        if phases is None and os.path.exists(flags_path):
             with open(flags_path, 'r') as f:
-                offline_steps = json.load(f).get('offline_steps')
-    return curves, offline_steps
+                run_flags = json.load(f)
+            phases = (run_flags['offline_steps'], run_flags.get('warmup_steps', 0))
+    return curves, phases
 
 
 def stack_curves(curves):
@@ -146,47 +224,48 @@ def stack_curves(curves):
 
 
 def load_arm(env, arm, metric):
-    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps) for one run group.
+    """Return (steps, metric values per seed with shape (num_seeds, num_steps), phases) for one run group.
 
-    Seeds are aligned on the steps they share. Returns (None, None, offline_steps) if the run group has no data.
+    Seeds are aligned on the steps they share. Returns (None, None, phases) if the run group has no data.
     """
-    curves, offline_steps = load_seed_curves(env, arm, metric)
+    curves, phases = load_seed_curves(env, arm, metric)
     if not curves:
-        return None, None, offline_steps
-    return (*stack_curves(list(curves.values())), offline_steps)
+        return None, None, phases
+    return (*stack_curves(list(curves.values())), phases)
 
 
 def load_task_average(envs, arm, metric):
-    """Return (steps, metric values per seed with shape (num_seeds, num_steps), offline_steps), where each seed's values
+    """Return (steps, metric values per seed with shape (num_seeds, num_steps), phases), where each seed's values
     are its mean over the run groups of the tasks `envs`.
 
     Only the seeds that every task has are used, at the evaluation steps that all of their runs share (so the average
-    stops at the slowest run). Returns (None, None, offline_steps) if no seed has data for every task.
+    stops at the slowest run). Returns (None, None, phases) if no seed has data for every task.
     """
     task_curves = []
-    offline_steps = None
+    phases = None
     for env in envs:
-        curves, env_offline_steps = load_seed_curves(env, arm, metric)
+        curves, env_phases = load_seed_curves(env, arm, metric)
         task_curves.append(curves)
-        offline_steps = offline_steps or env_offline_steps
+        phases = phases or env_phases
     seeds = sorted(set.intersection(*(set(curves) for curves in task_curves)))
     if not seeds:
-        return None, None, offline_steps
+        return None, None, phases
     steps, _ = stack_curves([curves[seed] for curves in task_curves for seed in seeds])
     values = np.array([np.mean([[curves[seed][s] for s in steps] for curves in task_curves], axis=0) for seed in seeds])
-    return steps, values, offline_steps
+    return steps, values, phases
 
 
-def plot_figure(name, curves):
+def plot_figure(agent, name, curves):
+    env_rows = get_env_rows(agent)
     # Each panel spans 2 columns of a grid that is 2x the widest row, so a shorter row can be centered.
-    # Each row of ENV_ROWS becomes len(METRICS) rows of panels (success rate above, episode return below). The
+    # Each row of env_rows becomes len(METRICS) rows of panels (success rate above, episode return below). The
     # environment title goes on the top panel of each environment, and the x axis label on the bottom one.
-    num_cols = max(len(row) for row in ENV_ROWS)
-    num_rows = len(ENV_ROWS) * len(METRICS)
+    num_cols = max(len(row) for row in env_rows)
+    num_rows = len(env_rows) * len(METRICS)
     fig = plt.figure(figsize=(5.9 * num_cols, 4.6 * num_rows), constrained_layout=True)
     grid = fig.add_gridspec(num_rows, 2 * num_cols)
     panels = []
-    for r, row in enumerate(ENV_ROWS):
+    for r, row in enumerate(env_rows):
         offset = num_cols - len(row)
         for m, (metric, ylabel) in enumerate(METRICS):
             for c, env_and_title in enumerate(row):
@@ -196,21 +275,25 @@ def plot_figure(name, curves):
                 panels.append((ax, env_and_title, metric, m == 0, m == len(METRICS) - 1))
     handles = {}
     for ax, (env, title), metric, is_top, is_bottom in panels:
-        offline_steps = None
+        phases = None
         for label, arm, style in curves:
             if isinstance(env, tuple):
-                steps, values, arm_offline_steps = load_task_average(env, arm, metric)
+                steps, values, arm_phases = load_task_average(env, arm, metric)
             else:
-                steps, values, arm_offline_steps = load_arm(env, arm, metric)
+                steps, values, arm_phases = load_arm(env, arm, metric)
             if steps is None:
                 print(f'  [missing] {title} / {arm} / {metric}: no eval.csv found (for some seed of every task)')
                 continue
-            offline_steps = offline_steps or arm_offline_steps
+            phases = phases or arm_phases
             is_reference = (label, arm, style) == REFERENCE
             if len(values) > 1 and not is_reference:
                 ax.fill_between(steps, values.min(0), values.max(0), color=style['color'], alpha=0.15, linewidth=0)
-            # The reference curve is thinner and drawn below the others.
-            line_kwargs = dict(linewidth=2.25, zorder=1.9) if is_reference else dict(linewidth=2.75, zorder=2)
+            # The reference curve is thinner and drawn below the others. The first curve (the default planner) is drawn on
+            # top, so that the offline part that it shares with other arms has its color.
+            if is_reference:
+                line_kwargs = dict(linewidth=2.25, zorder=1.9)
+            else:
+                line_kwargs = dict(linewidth=2.75, zorder=2.1 if label == curves[0][0] else 2)
             (line,) = ax.plot(steps, values.mean(0), label=label, **line_kwargs, **style)
             handles[label] = line
             print(
@@ -226,22 +309,36 @@ def plot_figure(name, curves):
             ax.set_xlabel('Steps')
         ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(500_000))
         ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f'{x / 1e6:g}M' if x else '0'))
-        if offline_steps:
+        if phases:
+            offline_steps, warmup_steps = phases
             ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
+            if warmup_steps > 0:
+                ax.axvline(offline_steps + warmup_steps, color='black', linestyle=':', linewidth=1)
         for side in ('top', 'right'):
             ax.spines[side].set_visible(False)
     labels = [label for label, _, _ in curves if label in handles]
-    fig.legend(
-        [handles[l] for l in labels],
-        labels,
-        loc='outside lower center',
-        # One row if the labels are short enough to fit, otherwise two rows.
-        ncol=len(labels) if sum(len(l) for l in labels) <= 90 else (len(labels) + 1) // 2,
-        frameon=False,
-        prop={'weight': 'bold'},
-        columnspacing=1.2,
-    )
-    out_path = os.path.join(FLAGS.out_dir, f'{name}.{FLAGS.format}')
+    if not labels:
+        print('  No data yet, so the figure is not saved.')
+        plt.close(fig)
+        return
+    # Use as many columns as fit in the figure's width.
+    for ncol in range(len(labels), 0, -1):
+        legend = fig.legend(
+            [handles[l] for l in labels],
+            labels,
+            loc='outside lower center',
+            ncol=ncol,
+            frameon=False,
+            prop={'weight': 'bold', 'size': 25 if num_cols > 2 else 17},
+            columnspacing=1.2,
+            handlelength=2.6,  # Long enough to tell dashed and solid curves apart.
+        )
+        if ncol == 1 or legend.get_window_extent(fig.canvas.get_renderer()).width <= 0.98 * fig.bbox.width:
+            break
+        legend.remove()
+    suffix = '_all-tasks' if FLAGS.tasks == 'all' else ''
+    out_path = os.path.join(FLAGS.out_dir, agent, f'{name}{suffix}.{FLAGS.format}')
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
     print(f'Saved {out_path}')
@@ -252,10 +349,13 @@ def main(_):
     out_dir = os.path.realpath(FLAGS.out_dir)
     if os.path.commonpath([sweep_dir, out_dir]) == sweep_dir:
         raise ValueError(f'--out_dir ({out_dir}) must be outside --sweep_dir ({sweep_dir}) so the data stays untouched.')
-    os.makedirs(FLAGS.out_dir, exist_ok=True)
-    for name, curves in FIGURES.items():
-        print(f'Figure "{name}":')
-        plot_figure(name, curves)
+    for agent in FLAGS.agents:
+        if agent not in ENVS:
+            raise ValueError(f'Unknown agent {agent} (supported: {list(ENVS)}).')
+    for agent in FLAGS.agents:
+        for name, curves in get_figures(agent).items():
+            print(f'Figure "{agent}/{name}":')
+            plot_figure(agent, name, curves)
 
 
 if __name__ == '__main__':
