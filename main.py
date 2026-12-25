@@ -16,6 +16,7 @@ from absl import app, flags, logging
 from ml_collections import config_flags
 
 from agents import agents
+from agents.planning import GAUSSIAN_PLAN_AGENTS, PLAN_AGENTS, get_plan_kwargs
 from envs.env_utils import make_env_and_datasets
 from utils.datasets import Dataset, ReplayBuffer
 from utils.evaluation import evaluate, flatten
@@ -68,15 +69,17 @@ flags.DEFINE_bool(
 flags.DEFINE_bool(
     'eval_with_planner',
     False,
-    'Evaluate fql_plan with its planner (replanning at every step) instead of the one-step policy. Requires '
+    'Evaluate a planning agent (fql_plan, iql_plan, or td3_plan) with its planner (replanning at every step) '
+    'instead of its policy. The candidates of iql_plan and td3_plan are the policy\'s deterministic action and actions with noise '
+    'of --collection_temperature. Requires '
     '--agent.plan_horizon > 0 or --agent.plan_samples > 1, and --agent.plan_execute_steps=1.',
 )
 flags.DEFINE_bool(
     'collect_with_planner',
     False,
-    'Collect online data with fql_plan\'s planner (replanning at every step) instead of the one-step policy. Uses the '
-    'same planning setting as --eval_with_planner. Requires --agent.plan_horizon > 0 or --agent.plan_samples > 1, '
-    'and --agent.plan_execute_steps=1.',
+    'Collect online data with the planner of a planning agent (replanning at every step) instead of its policy. Uses '
+    'the same planning setting as --eval_with_planner, but all candidates of iql_plan and td3_plan have noise. Requires '
+    '--agent.plan_horizon > 0 or --agent.plan_samples > 1, and --agent.plan_execute_steps=1.',
 )
 
 flags.DEFINE_float('p_aug', None, 'Probability of applying image augmentation.')
@@ -116,14 +119,15 @@ flags.DEFINE_float(
     None,
     'Action sampling temperature for online data collection. It multiplies the standard deviation of the exploration '
     'noise: 1 for IQL with const_std=True, and actor_noise for ReBRAC and TD3 (whose target action noise is not '
-    'affected). Unused by flow policies (e.g., FQL) and with --collect_with_planner. (default: the value for the agent '
+    'affected). With the planner of iql_plan or td3_plan, it is the temperature of the candidates\' noise in both data '
+    'collection and evaluation. Unused by flow policies (e.g., FQL and FQL-plan). (default: the value for the agent '
     'in DEFAULT_COLLECTION_TEMPERATURES, or 1 for other agents).',
 )
 flags.DEFINE_float(
     'warmup_collection_temperature',
     None,
     'Like --collection_temperature, but for the warmup steps (--warmup_steps) only. 0 collects the warmup data without '
-    'noise, as in evaluation (default: --collection_temperature).',
+    'noise, as in evaluation. Must equal --collection_temperature when planning (default: --collection_temperature).',
 )
 finetuning_buffer_names = ['offline', 'combined', 'online']
 flags.DEFINE_enum(
@@ -163,6 +167,8 @@ DEFAULT_COLLECTION_TEMPERATURES = {
     # the std of the target policy smoothing noise in the critic update, which should stay at 0.2.
     'td3': 0.5,
 }
+DEFAULT_COLLECTION_TEMPERATURES['iql_plan'] = DEFAULT_COLLECTION_TEMPERATURES['iql']
+DEFAULT_COLLECTION_TEMPERATURES['td3_plan'] = DEFAULT_COLLECTION_TEMPERATURES['td3']
 
 # Agents that share FQL's update signature and online fine-tuning options.
 FQL_AGENTS = ['fql', 'fql_plan']
@@ -177,24 +183,32 @@ def update_agent(agent, batch, config, i, bc_batch=None, critic_batch=None, dyna
     if config['agent_name'] in FQL_AGENTS:
         logging.info(f'Update step {i}')
         return agent.update(batch, bc_batch=bc_batch, critic_batch=critic_batch, dynamics_batch=dynamics_batch)
-    if config['agent_name'] in ['rebrac', 'td3']:
+    if config['agent_name'] in ['rebrac', 'td3', 'td3_plan']:
         # ReBRAC and TD3 update the actor only every `actor_freq` steps.
         return agent.update(batch, full_update=(i % config['actor_freq'] == 0))
     return agent.update(batch)
 
 
 def use_planner_for(flag_name, config):
-    """Return whether to select actions with fql_plan's planner for the given flag (--eval_with_planner or
+    """Return whether to select actions with the agent's planner for the given flag (--eval_with_planner or
     --collect_with_planner), after checking that the agent's planning setting supports it.
 
     The planner replans at every step, so it requires plan_execute_steps=1. With plan_horizon=0 and plan_samples=1, the
-    planner would only sample the one-step policy, so the one-step policy is used instead (with the same RNG usage as
-    without the flag).
+    planner would only use the policy (with the usual noise in data collection), so the policy is used directly instead
+    (with the same RNG usage as without the flag).
     """
     if not FLAGS[flag_name].value:
         return False
-    if config['agent_name'] != 'fql_plan':
-        raise ValueError(f'--{flag_name} requires --agent=agents/fql_plan.py, but got {config["agent_name"]}.')
+    if config['agent_name'] not in PLAN_AGENTS:
+        raise ValueError(
+            f'--{flag_name} requires a planning agent ({", ".join(PLAN_AGENTS)}), but got {config["agent_name"]}.'
+        )
+    # The planner uses --collection_temperature for all data collection and evaluation.
+    if FLAGS.warmup_collection_temperature != FLAGS.collection_temperature:
+        raise ValueError(
+            f'--{flag_name} requires --warmup_collection_temperature ({FLAGS.warmup_collection_temperature}) to equal '
+            f'--collection_temperature ({FLAGS.collection_temperature}).'
+        )
     if config['plan_execute_steps'] != 1:
         raise ValueError(
             f'--{flag_name} replans at every step, so it requires --agent.plan_execute_steps=1, but got '
@@ -204,9 +218,11 @@ def use_planner_for(flag_name, config):
     if config['plan_horizon'] == 0 and config['plan_samples'] == 1:
         logging.warning(
             f'--{flag_name} is set with --agent.plan_horizon=0 and --agent.plan_samples=1, so the planner is not used '
-            f'(it would only sample the one-step policy).'
+            f'(it would only use the policy).'
         )
         return False
+    if config['agent_name'] in GAUSSIAN_PLAN_AGENTS and FLAGS.collection_temperature == 0:
+        logging.warning(f'--{flag_name} has no effect with --collection_temperature=0 (all candidates are the same).')
     return True
 
 
@@ -237,6 +253,7 @@ def run_eval(agent, i, eval_env, config, eval_logger, timer, use_planner):
             num_eval_episodes=FLAGS.eval_episodes,
             num_video_episodes=FLAGS.video_episodes,
             video_frame_skip=FLAGS.video_frame_skip,
+            eval_temperature=FLAGS.collection_temperature if use_planner else 0,
             use_planner=use_planner,
         )
         renders.extend(cur_renders)
@@ -397,12 +414,12 @@ def main(_):
         example_batch['actions'],
         config,
     )
-    if config['agent_name'] == 'fql_plan':
+    if config['agent_name'] in PLAN_AGENTS:
         # Normalization statistics of the dynamics model.
         agent = agent.set_dynamics_stats(train_dataset)
 
-    # Evaluate and collect online data with fql_plan's planner if requested (otherwise, with the one-step policy like
-    # FQL). Both use the agent's planning setting (plan_horizon, plan_samples, planning_score).
+    # Evaluate and collect online data with the agent's planner if requested (otherwise, with its policy). Both
+    # use the agent's planning setting (plan_horizon, plan_samples, planning_score).
     eval_with_planner = use_planner_for('eval_with_planner', config)
     collect_with_planner = use_planner_for('collect_with_planner', config)
     if FLAGS.collect_with_planner and FLAGS.online_steps == 0:
@@ -479,7 +496,10 @@ def main(_):
 
             with timer('act'):
                 if collect_with_planner:
-                    action = agent.plan_actions(ob, key)[0]
+                    plan_kwargs = get_plan_kwargs(
+                        config['agent_name'], FLAGS.collection_temperature, include_policy_action=False
+                    )
+                    action = agent.plan_actions(ob, key, **plan_kwargs)[0]
                 else:
                     temperature = FLAGS.warmup_collection_temperature if in_warmup else FLAGS.collection_temperature
                     action = agent.sample_actions(observations=ob, temperature=temperature, seed=key)

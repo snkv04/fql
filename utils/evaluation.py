@@ -4,6 +4,8 @@ import jax
 import numpy as np
 from tqdm import trange
 
+from agents.planning import get_plan_kwargs
+
 
 def supply_rng(f, rng=jax.random.PRNGKey(0)):
     """Helper function to split the random number generator key before each call to the function."""
@@ -67,7 +69,8 @@ def evaluate(
         num_eval_episodes: Number of episodes to evaluate the agent.
         num_video_episodes: Number of episodes to render. These episodes are not included in the statistics.
         video_frame_skip: Number of frames to skip between renders.
-        eval_temperature: Action sampling temperature (unused with the planner).
+        eval_temperature: Action sampling temperature. With the planner, this is the temperature of the candidates' noise
+            (unused by fql_plan).
         use_planner: Whether to select actions with the agent's planner (`plan_actions`), replanning at every step,
             instead of `sample_actions`. The agent must plan one action at a time (`plan_execute_steps` = 1).
 
@@ -85,7 +88,8 @@ def evaluate(
         def plan_action(observations, seed, temperature=0):
             # plan_actions returns the best candidate's first plan_execute_steps (= 1) actions;
             # [0] drops the time axis.
-            return agent.plan_actions(observations, seed)[0]
+            plan_kwargs = get_plan_kwargs(agent.config['agent_name'], temperature, include_policy_action=True)
+            return agent.plan_actions(observations, seed, **plan_kwargs)[0]
 
         action_fn = plan_action
     else:

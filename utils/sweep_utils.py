@@ -37,6 +37,7 @@ AGENT_ENV_EXTRA_FLAGS = {
         for pattern in ['cube-*', 'scene-*', 'puzzle-*']
     },
 }
+AGENT_ENV_EXTRA_FLAGS['iql_plan'] = AGENT_ENV_EXTRA_FLAGS['iql']
 
 
 def get_env_extra_flags(env_name, agent_name):

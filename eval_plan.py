@@ -1,4 +1,8 @@
-"""Evaluate saved FQL-plan checkpoints of one or more training runs (e.g., seeds) with a planning setting.
+"""Evaluate saved checkpoints of one or more training runs (e.g., seeds) with a planning setting.
+
+The runs can be of a planning agent (fql_plan, iql_plan, or td3_plan). Runs of iql and td3 are also supported, but only
+with --plan_horizon=0 (best-of-N), since they have no dynamics model. For all agents but fql_plan, --plan_temperature
+sets the noise of the candidates, one of which is always the policy's deterministic action.
 
 Example:
     python eval_plan.py --run_dirs=exp/fql/Debug/<time>_job<id>_sd000,exp/fql/Debug/<time>_job<id>_sd001 --plan_horizon=3 --plan_samples=16
@@ -31,6 +35,9 @@ from absl import app, flags, logging
 from tqdm import trange
 
 from agents import agents
+from agents.iql_plan import get_config as get_iql_plan_config
+from agents.planning import PLAN_AGENTS, get_plan_kwargs, to_plan_agent
+from agents.td3_plan import get_config as get_td3_plan_config
 from envs.env_utils import make_env_and_datasets
 from utils.datasets import Dataset
 from utils.evaluation import add_to, average_stats, flatten
@@ -45,6 +52,15 @@ flags.DEFINE_integer('plan_horizon', 0, 'Planning horizon H.')
 flags.DEFINE_integer('plan_samples', 1, 'Number of candidates N.')
 flags.DEFINE_enum('planning_score', 'last', ['last', 'best', 'all'], 'Planning score; only used for H > 0.')
 flags.DEFINE_integer('plan_execute_steps', 1, 'Planned actions to execute before replanning (capped at H + 1).')
+flags.DEFINE_float(
+    'plan_temperature',
+    None,
+    'Temperature of the noise of the candidates (default: --collection_temperature of the training run). Not supported '
+    'by fql_plan.',
+)
+flags.DEFINE_enum(
+    'plan_q_agg', None, ['min', 'mean'], 'Q aggregation for scoring plans (default: that of the agent\'s config).'
+)
 flags.DEFINE_integer('eval_episodes', 50, 'Number of evaluation episodes per setting.')
 flags.DEFINE_integer('video_episodes', 3, 'Number of video episodes per checkpoint (logged to W&B only).')
 flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
@@ -64,6 +80,11 @@ flags.DEFINE_string(
 flags.mark_flag_as_required('run_dirs')
 
 KEY_FIELDS = ['run_dir', 'step', 'plan_horizon', 'plan_samples', 'planning_score', 'plan_execute_steps']
+# Settings that are empty for fql_plan by default, and in rows from before they existed.
+EXTRA_KEY_FIELDS = ['plan_temperature', 'plan_q_agg']
+
+# Agents without a dynamics model -> configs of the planning agents that they are evaluated as.
+BASE_AGENT_PLAN_CONFIGS = {'iql': get_iql_plan_config, 'td3': get_td3_plan_config}
 
 
 def to_tuples(x):
@@ -75,7 +96,7 @@ def to_tuples(x):
     return x
 
 
-def evaluate_planner(agent, env, num_episodes, seed, num_video_episodes=0, video_frame_skip=3):
+def evaluate_planner(agent, env, num_episodes, seed, num_video_episodes=0, video_frame_skip=3, plan_temperature=None):
     """Evaluate `agent.plan_actions`, executing the returned planned actions before replanning.
 
     The `num_video_episodes` rendered episodes run after the evaluation episodes and are not included in the statistics
@@ -86,11 +107,12 @@ def evaluate_planner(agent, env, num_episodes, seed, num_video_episodes=0, video
         and the rendered videos.
     """
     rng = jax.random.PRNGKey(seed)
+    plan_kwargs = get_plan_kwargs(agent.config['agent_name'], plan_temperature, include_policy_action=True)
 
     # Compile the planner before timing.
     np.random.seed(seed)
     observation, _ = env.reset(seed=seed)
-    jax.block_until_ready(agent.plan_actions(observation, rng))
+    jax.block_until_ready(agent.plan_actions(observation, rng, **plan_kwargs))
 
     stats = defaultdict(list)
     renders = []
@@ -110,7 +132,8 @@ def evaluate_planner(agent, env, num_episodes, seed, num_video_episodes=0, video
             if not planned_actions:
                 rng, key = jax.random.split(rng)
                 start = time.time()
-                planned_actions = list(np.array(agent.plan_actions(observation, key)))  # Blocks until computed.
+                # np.array blocks until the actions are computed.
+                planned_actions = list(np.array(agent.plan_actions(observation, key, **plan_kwargs)))
                 if not should_render:
                     plan_time += time.time() - start
             action = np.clip(planned_actions.pop(0), -1, 1)
@@ -133,12 +156,18 @@ def evaluate_planner(agent, env, num_episodes, seed, num_video_episodes=0, video
 
 
 def load_run_flags(run_dir):
-    """Load the training flags of an fql_plan run and return them with the (hashable) agent config."""
+    """Load the training flags of a run and return them with the (hashable) agent config."""
     with open(os.path.join(run_dir, 'flags.json')) as f:
         train_flags = json.load(f)
     config = to_tuples(train_flags['agent'])
-    assert config['agent_name'] == 'fql_plan', f'Expected an fql_plan run, got {config["agent_name"]}.'
+    supported = [*PLAN_AGENTS, *BASE_AGENT_PLAN_CONFIGS]
+    assert config['agent_name'] in supported, f'Expected a run of {supported}, got {config["agent_name"]}.'
     return train_flags, config
+
+
+def stringify(row):
+    """Return the row with its values as strings (as when read from the CSV)."""
+    return {k: '' if v is None else str(v) for k, v in row.items()}
 
 
 def read_rows(output):
@@ -201,8 +230,28 @@ def get_plan_setting(horizon, num_samples, planning_score, plan_execute_steps):
     return horizon, num_samples, planning_score, min(plan_execute_steps, horizon + 1)
 
 
+def get_plan_temperature(train_flags):
+    """Return the temperature of the candidates' noise for a training run (None for fql_plan, which has none)."""
+    if train_flags['agent']['agent_name'] == 'fql_plan':
+        assert FLAGS.plan_temperature is None, '--plan_temperature is not supported by fql_plan.'
+        return None
+    if FLAGS.plan_temperature is not None:
+        return FLAGS.plan_temperature
+    # Runs from before --collection_temperature existed used a temperature of 1.
+    return train_flags.get('collection_temperature', 1.0)
+
+
+def as_plan_agent(agent):
+    """Return the agent as a planning agent (unchanged if it already is one)."""
+    name = agent.config['agent_name']
+    if name in PLAN_AGENTS:
+        return agent
+    plan_config = {**to_tuples(BASE_AGENT_PLAN_CONFIGS[name]().to_dict()), **agent.config, 'agent_name': f'{name}_plan'}
+    return to_plan_agent(agent, agents[f'{name}_plan'], plan_config)
+
+
 def with_plan_settings(agent, horizon, num_samples, planning_score, plan_execute_steps):
-    """Return the agent with the given planning settings in its config."""
+    """Return the agent with the given planning settings (and --plan_q_agg, if set) in its config."""
     return agent.replace(
         config=agent.config.copy(
             dict(
@@ -210,22 +259,28 @@ def with_plan_settings(agent, horizon, num_samples, planning_score, plan_execute
                 plan_samples=num_samples,
                 planning_score=planning_score if horizon > 0 else 'last',
                 plan_execute_steps=plan_execute_steps,
+                **({} if FLAGS.plan_q_agg is None else dict(plan_q_agg=FLAGS.plan_q_agg)),
             )
         )
     )
 
 
-def init_wandb(train_flags, run_dir, group, setting):
+def init_wandb(train_flags, run_dir, group, setting, extra_setting):
     """Create or resume the W&B run of a training run and planning setting (one run for all of its checkpoints)."""
     horizon, num_samples, planning_score, plan_execute_steps = setting
     run_name = os.path.basename(os.path.normpath(run_dir))
-    id_source = '|'.join(map(str, [os.path.abspath(run_dir), group, *setting, FLAGS.seed, FLAGS.eval_episodes]))
+    # Unset extra settings are left out, so that the IDs of runs without them are the same as before they existed.
+    extra = {k: v for k, v in extra_setting.items() if v != ''}
+    extra_ids = [f'{k}={v}' for k, v in extra.items()]
+    id_source = '|'.join(
+        map(str, [os.path.abspath(run_dir), group, *setting, FLAGS.seed, FLAGS.eval_episodes, *extra_ids])
+    )
     run_id = hashlib.md5(id_source.encode()).hexdigest()[:16]
 
     return wandb.init(
         project=FLAGS.wandb_project,
         group=group,
-        name=f'{run_name}_H{horizon}_N{num_samples}_{planning_score}_x{plan_execute_steps}',
+        name='_'.join([f'{run_name}_H{horizon}_N{num_samples}_{planning_score}_x{plan_execute_steps}', *extra_ids]),
         id=run_id,
         resume='allow',
         config=dict(
@@ -239,6 +294,7 @@ def init_wandb(train_flags, run_dir, group, setting):
             plan_samples=num_samples,
             planning_score=planning_score,
             plan_execute_steps=plan_execute_steps,
+            **extra,
             eval_seed=FLAGS.seed,
             eval_episodes=FLAGS.eval_episodes,
         ),
@@ -251,17 +307,30 @@ def evaluate_run(run_dir, train_flags, config, eval_env, example_batch, group, s
     New rows are appended to `rows`, which are written to `output` after each checkpoint.
     """
     horizon, num_samples, planning_score, plan_execute_steps = setting
-    done_keys = {tuple(row[k] for k in KEY_FIELDS) for row in rows}
+    temperature = get_plan_temperature(train_flags)
+    extra_setting = dict(
+        plan_temperature='' if temperature is None else temperature, plan_q_agg=FLAGS.plan_q_agg or ''
+    )
+    done_keys = {
+        (*(row[k] for k in KEY_FIELDS), *(row.get(k) or '' for k in EXTRA_KEY_FIELDS)) for row in map(stringify, rows)
+    }
 
     steps = get_checkpoint_steps(run_dir, FLAGS.steps)
-    steps = [step for step in steps if tuple(str(k) for k in (run_dir, step, *setting)) not in done_keys]
+    steps = [
+        step
+        for step in steps
+        if tuple(map(str, (run_dir, step, *setting, *extra_setting.values()))) not in done_keys
+    ]
     if not steps:
         print(f'All checkpoints of {run_dir} are already evaluated with this setting.')
         return
     agent = make_agent(train_flags, config, example_batch)
 
     # Keep one W&B run open for all checkpoints (logged points are uploaded as they are logged).
-    with init_wandb(train_flags, run_dir, group, setting) if FLAGS.wandb else contextlib.nullcontext() as run:
+    wandb_context = (
+        init_wandb(train_flags, run_dir, group, setting, extra_setting) if FLAGS.wandb else contextlib.nullcontext()
+    )
+    with wandb_context as run:
         if run is not None:
             logging.info(
                 'W&B run: %s (project %s, group %s, name %s, %s).',
@@ -277,19 +346,30 @@ def evaluate_run(run_dir, train_flags, config, eval_env, example_batch, group, s
         for step in steps:
             print(
                 f'{run_dir}, step {step}: H={horizon}, N={num_samples}, score={planning_score}, '
-                f'execute={plan_execute_steps}'
+                f'execute={plan_execute_steps}, {extra_setting}'
             )
 
-            step_agent = restore_agent(agent, run_dir, step)
+            step_agent = as_plan_agent(restore_agent(agent, run_dir, step))
             cell_agent = with_plan_settings(step_agent, *setting)
             # Videos are only logged to W&B, so skip rendering without it.
             num_video_episodes = FLAGS.video_episodes if FLAGS.wandb else 0
             results, renders = evaluate_planner(
-                cell_agent, eval_env, FLAGS.eval_episodes, FLAGS.seed, num_video_episodes, FLAGS.video_frame_skip
+                cell_agent,
+                eval_env,
+                FLAGS.eval_episodes,
+                FLAGS.seed,
+                num_video_episodes,
+                FLAGS.video_frame_skip,
+                plan_temperature=temperature,
             )
 
             rows.append(
-                {**dict(zip(KEY_FIELDS, (run_dir, step, *setting))), 'eval_episodes': FLAGS.eval_episodes, **results}
+                {
+                    **dict(zip(KEY_FIELDS, (run_dir, step, *setting))),
+                    **extra_setting,
+                    'eval_episodes': FLAGS.eval_episodes,
+                    **results,
+                }
             )
             write_rows(output, rows)
             if run is not None:
@@ -322,6 +402,10 @@ def main(_):
 
     setting = get_plan_setting(FLAGS.plan_horizon, FLAGS.plan_samples, FLAGS.planning_score, FLAGS.plan_execute_steps)
     horizon, num_samples = setting[:2]
+    for run_dir, (_, config) in zip(run_dirs, run_flags):
+        assert horizon == 0 or config['agent_name'] in PLAN_AGENTS, (
+            f'{run_dir} ({config["agent_name"]}) has no dynamics model, so it requires --plan_horizon=0.'
+        )
     group_prefix = FLAGS.wandb_group_prefix or f'{os.path.basename(os.path.normpath(run_dirs[0]))}-eval'
     group = f'{group_prefix}_H{horizon}_N{num_samples}'
 
