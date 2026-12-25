@@ -30,7 +30,7 @@ class TD3Agent(flax.struct.PyTreeNode):
     - The networks use GELU (not ReLU), critic layer normalization, a small initialization of the actor's final layer
       (so that initial actions are close to 0), and by default 4 hidden layers of 512 units (not 2 of 256).
     - By default, the agent is trained offline, then optionally online. Online, there is no initial random-action phase,
-      the exploration noise has a std of 0.2 and is clipped to [-0.5, 0.5] (not 0.1 and unclipped), and the BC term uses
+      the exploration noise is clipped to [-0.5, 0.5] (its std is 0.1 by default, see main.py), and the BC term uses
       the actions of the sampled buffer, which can include the agent's own past actions.
 
     Differences from the update step of this codebase's ReBRAC (agents/rebrac.py):

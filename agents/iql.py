@@ -13,7 +13,15 @@ from utils.networks import Actor, Value
 
 
 class IQLAgent(flax.struct.PyTreeNode):
-    """Implicit Q-learning (IQL) agent."""
+    """Implicit Q-learning (IQL) agent.
+
+    Differences from IQL (Kostrikov et al., 2022) in the default settings:
+    - The actor loss is DDPG+BC (actor_loss='ddpgbc'), not AWR (actor_loss='awr'). This changes the meaning of alpha: it
+      is the BC coefficient in DDPG+BC (higher alpha = more BC), but the inverse temperature in AWR (higher alpha =
+      greedier), so its value should be set for the actor loss that is used.
+    - The policy has a constant std of 1 (const_std=True), but online data is collected with a std of 0.1 by default, by
+      scaling the policy's std with the sampling temperature (see DEFAULT_COLLECTION_TEMPERATURES in main.py).
+    """
 
     rng: Any
     network: Any

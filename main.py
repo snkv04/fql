@@ -113,10 +113,11 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_float(
     'collection_temperature',
-    1.0,
+    None,
     'Action sampling temperature for online data collection. It multiplies the standard deviation of the exploration '
-    'noise: 1 for IQL with const_std=True, and actor_noise for ReBRAC (whose target action noise is not affected). '
-    'Unused by flow policies (e.g., FQL) and with --collect_with_planner.',
+    'noise: 1 for IQL with const_std=True, and actor_noise for ReBRAC and TD3 (whose target action noise is not '
+    'affected). Unused by flow policies (e.g., FQL) and with --collect_with_planner. (default: the value for the agent '
+    'in DEFAULT_COLLECTION_TEMPERATURES, or 1 for other agents).',
 )
 flags.DEFINE_float(
     'warmup_collection_temperature',
@@ -151,6 +152,17 @@ flags.DEFINE_enum(
 )
 
 config_flags.DEFINE_config_file('agent', 'agents/fql.py', lock_config=False)
+
+# Agent name -> default of --collection_temperature (1 for agents that are not listed). The temperature is not the std
+# of the collection noise, but a multiplier of the agent's own std:
+#     noise std = temperature * (agent's std at temperature 1).
+# These defaults give both agents a noise std of 0.1, as in the TD3+BC paper:
+DEFAULT_COLLECTION_TEMPERATURES = {
+    'iql': 0.1,  # 0.1 * 1.0 (std of the policy with const_std=True) = 0.1.
+    # 0.5 * 0.2 (default actor_noise) = 0.1. We lower the temperature instead of actor_noise, because actor_noise is also
+    # the std of the target policy smoothing noise in the critic update, which should stay at 0.2.
+    'td3': 0.5,
+}
 
 # Agents that share FQL's update signature and online fine-tuning options.
 FQL_AGENTS = ['fql', 'fql_plan']
@@ -294,9 +306,22 @@ def resume_from_checkpoint(agent, config, train_logger, eval_logger):
     return agent, epoch + 1, copied_eval_steps
 
 
+def resolve_default_flags_for_logging():
+    """Replace the unset (None) collection temperatures in FLAGS with their defaults.
+
+    This has to be called before the flags are logged, so that W&B and flags.json have the values that the run uses
+    instead of None. The run itself also reads these values from FLAGS.
+    """
+    if FLAGS.collection_temperature is None:
+        FLAGS.collection_temperature = DEFAULT_COLLECTION_TEMPERATURES.get(FLAGS.agent['agent_name'], 1.0)
+    if FLAGS.warmup_collection_temperature is None:
+        FLAGS.warmup_collection_temperature = FLAGS.collection_temperature
+
+
 def main(_):
     # Set up logger.
     exp_name = get_exp_name(FLAGS.seed)
+    resolve_default_flags_for_logging()
     setup_wandb(project='fql', group=FLAGS.run_group, name=exp_name)
 
     FLAGS.save_dir = os.path.join(FLAGS.save_dir, wandb.run.project, FLAGS.save_subdir, FLAGS.run_group, exp_name)
@@ -313,8 +338,6 @@ def main(_):
         assert 'singletask' in FLAGS.env_name, 'Rendering is currently only supported for OGBench environments.'
     assert FLAGS.utd_ratio >= 1, 'UTD ratio must be a positive integer.'
     assert FLAGS.collection_temperature >= 0, 'Collection temperature must be nonnegative.'
-    if FLAGS.warmup_collection_temperature is None:
-        FLAGS.warmup_collection_temperature = FLAGS.collection_temperature
     assert FLAGS.warmup_collection_temperature >= 0, 'Warmup collection temperature must be nonnegative.'
     assert FLAGS.warmup_steps >= 0, 'Warmup steps must be a nonnegative integer.'
     assert 0 < FLAGS.anchor_fraction <= 1, '--anchor_fraction must be in (0, 1].'
