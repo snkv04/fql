@@ -89,9 +89,21 @@ def find_completed_run(run_group_dir, seed):
     return None
 
 
-def get_queued_job_names():
-    """Return the names of the user's Slurm jobs that are pending or running (a job's name is its script's name)."""
+def get_queued_jobs():
+    """Return {name: job ID} of the user's Slurm jobs that are pending or running (a job's name is its script's name).
+
+    If several jobs have the same name, the ID is that of the latest one.
+    """
     result = subprocess.run(
-        ['squeue', '--noheader', '--user', getpass.getuser(), '--format=%j'], check=True, capture_output=True, text=True
+        ['squeue', '--noheader', '--user', getpass.getuser(), '--format=%A %j'],
+        check=True,
+        capture_output=True,
+        text=True,
     )
-    return set(result.stdout.split())
+    jobs = sorted((int(job_id), name) for job_id, name in (line.split() for line in result.stdout.splitlines() if line))
+    return {name: job_id for job_id, name in jobs}
+
+
+def get_queued_job_names():
+    """Return the names of the user's Slurm jobs that are pending or running."""
+    return set(get_queued_jobs())

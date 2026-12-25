@@ -101,7 +101,5 @@ class FQLPlanAgent(PlannerMixin, FQLAgent):
 def get_config():
     config = add_plan_config(get_fql_config())
     config.agent_name = 'fql_plan'  # Agent name.
-    config.freeze_dynamics_online = False  # Whether to freeze the dynamics model during online fine-tuning.
-    config.freeze_dynamics = False  # Whether the dynamics model is frozen (set automatically from freeze_dynamics_online).
     config.plan_q_agg = ml_collections.config_dict.placeholder(str)  # Q aggregation for scoring plans ('min' or 'mean'; None: use q_agg).
     return config

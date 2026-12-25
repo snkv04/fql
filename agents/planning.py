@@ -116,9 +116,8 @@ class PlannerMixin:
         else:
             target = (next_observations - self.obs_mean) / self.obs_std
 
-        # A frozen dynamics model (only in fql_plan) is evaluated with its current params (no gradient) to keep the
-        # diagnostics.
-        dynamics_params = None if self.config.get('freeze_dynamics', False) else grad_params
+        # A frozen dynamics model is evaluated with its current params (no gradient) to keep the diagnostics.
+        dynamics_params = None if self.config['freeze_dynamics'] else grad_params
         pred = self.dynamics_network.select('dynamics')(
             self.dynamics_inputs(observations, batch['actions']), params=dynamics_params
         )
@@ -233,6 +232,8 @@ def add_plan_config(config):
     Each agent also has to define plan_q_agg, whose default depends on the agent.
     """
     config.dynamics_hidden_dims = (512, 512, 512, 512)  # Dynamics model hidden dimensions.
+    config.freeze_dynamics_online = False  # Whether to freeze the dynamics model during online fine-tuning.
+    config.freeze_dynamics = False  # Whether the dynamics model is frozen (set automatically from freeze_dynamics_online).
     config.predict_delta = True  # Whether the dynamics model predicts s' - s (True) or s' (False).
     config.plan_horizon = 0  # Number of dynamics model steps per plan (0: best-of-N without the dynamics model).
     config.plan_samples = 1  # Number of candidates.

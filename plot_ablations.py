@@ -45,8 +45,8 @@ METRICS = [
 ]
 
 # One row of panels per list: (env name in the run group, panel title). Shorter rows are centered. For an
-# (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py,
-# the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
+# (alpha, discount) pair that is not the environment's pair in UNSUFFIXED_HPARAMS of submit_freeze_and_buffer_sweep.py
+# (as of commit 842131b), the name includes the pair, e.g. ('cube-double-play-task1_a1000_g0.99', '... (alpha=1000)'), and for online steps other
 # than BASE_ONLINE_STEPS (1M) it ends with them, e.g. ('cube-triple-play-task2_a300_g0.99_3mon', '... (3M online)').
 # A panel whose env name is a tuple of env names averages them (see load_task_average).
 def env_row(env_prefix, suffix):

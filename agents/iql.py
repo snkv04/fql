@@ -37,7 +37,9 @@ class IQLAgent(flax.struct.PyTreeNode):
         """Compute the IQL value loss."""
         q1, q2 = self.network.select('target_critic')(batch['observations'], actions=batch['actions'])
         q = jnp.minimum(q1, q2)
-        v = self.network.select('value')(batch['observations'], params=grad_params)
+        # Frozen networks are evaluated with their current params (no gradient) to keep the diagnostics.
+        value_params = None if self.config['freeze_value'] else grad_params
+        v = self.network.select('value')(batch['observations'], params=value_params)
         value_loss = self.expectile_loss(q - v, q - v, self.config['expectile']).mean()
 
         return value_loss, {
@@ -52,7 +54,8 @@ class IQLAgent(flax.struct.PyTreeNode):
         next_v = self.network.select('value')(batch['next_observations'])
         q = batch['rewards'] + self.config['discount'] * batch['masks'] * next_v
 
-        q1, q2 = self.network.select('critic')(batch['observations'], actions=batch['actions'], params=grad_params)
+        critic_params = None if self.config['freeze_critic'] else grad_params
+        q1, q2 = self.network.select('critic')(batch['observations'], actions=batch['actions'], params=critic_params)
         critic_loss = ((q1 - q) ** 2 + (q2 - q) ** 2).mean()
 
         return critic_loss, {
@@ -64,6 +67,7 @@ class IQLAgent(flax.struct.PyTreeNode):
 
     def actor_loss(self, batch, grad_params, rng=None):
         """Compute the actor loss (AWR or DDPG+BC)."""
+        actor_params = None if self.config['freeze_actor'] else grad_params
         if self.config['actor_loss'] == 'awr':
             # AWR loss.
             v = self.network.select('value')(batch['observations'])
@@ -74,7 +78,7 @@ class IQLAgent(flax.struct.PyTreeNode):
             exp_a = jnp.exp(adv * self.config['alpha'])
             exp_a = jnp.minimum(exp_a, 100.0)
 
-            dist = self.network.select('actor')(batch['observations'], params=grad_params)
+            dist = self.network.select('actor')(batch['observations'], params=actor_params)
             log_prob = dist.log_prob(batch['actions'])
 
             actor_loss = -(exp_a * log_prob).mean()
@@ -90,7 +94,7 @@ class IQLAgent(flax.struct.PyTreeNode):
             return actor_loss, actor_info
         elif self.config['actor_loss'] == 'ddpgbc':
             # DDPG+BC loss.
-            dist = self.network.select('actor')(batch['observations'], params=grad_params)
+            dist = self.network.select('actor')(batch['observations'], params=actor_params)
             if self.config['const_std']:
                 q_actions = jnp.clip(dist.mode(), -1, 1)
             else:
@@ -150,6 +154,10 @@ class IQLAgent(flax.struct.PyTreeNode):
         )
         network.params[f'modules_target_{module_name}'] = new_target_params
 
+    def frozen_modules(self):
+        """Return the names of the network modules that are frozen (not updated)."""
+        return [name for name in ['actor', 'critic', 'value'] if self.config[f'freeze_{name}']]
+
     @jax.jit
     def update(self, batch):
         """Update the agent and return a new agent with information dictionary."""
@@ -159,7 +167,13 @@ class IQLAgent(flax.struct.PyTreeNode):
             return self.total_loss(batch, grad_params, rng=rng)
 
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
-        self.target_update(new_network, 'critic')
+
+        # Restore the params of frozen modules, since Adam's momentum would otherwise keep updating them.
+        for module_name in self.frozen_modules():
+            new_network.params[f'modules_{module_name}'] = self.network.params[f'modules_{module_name}']
+
+        if not self.config['freeze_critic']:
+            self.target_update(new_network, 'critic')
 
         return self.replace(network=new_network, rng=new_rng), info
 
@@ -264,6 +278,12 @@ def get_config():
             alpha=10.0,  # Temperature in AWR or BC coefficient in DDPG+BC.
             online_alpha=ml_collections.config_dict.placeholder(float),  # alpha during online fine-tuning (None: use alpha).
             const_std=True,  # Whether to use constant standard deviation for the actor.
+            freeze_actor_online=False,  # Whether to freeze the actor during online fine-tuning.
+            freeze_critic_online=False,  # Whether to freeze the critic (and target critic) during online fine-tuning.
+            freeze_value_online=False,  # Whether to freeze the value network (V) during online fine-tuning.
+            freeze_actor=False,  # Whether the actor is frozen (set automatically from freeze_actor_online).
+            freeze_critic=False,  # Whether the critic is frozen (set automatically from freeze_critic_online).
+            freeze_value=False,  # Whether the value network is frozen (set automatically from freeze_value_online).
             encoder=ml_collections.config_dict.placeholder(str),  # Visual encoder name (None, 'impala_small', etc.).
         )
     )

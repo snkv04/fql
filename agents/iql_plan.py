@@ -40,6 +40,10 @@ class IQLPlanAgent(GaussianPlannerMixin, IQLAgent):
 
         return loss + dynamics_loss, info
 
+    def frozen_modules(self):
+        """Return the names of the network modules that are frozen (not updated)."""
+        return super().frozen_modules() + (['dynamics'] if self.config['freeze_dynamics'] else [])
+
     @classmethod
     def create(
         cls,

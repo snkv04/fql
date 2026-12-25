@@ -1,30 +1,32 @@
-"""Generate and submit Slurm scripts for the freezing and fine-tuning buffer ablation of fql_plan (offline-to-online).
+"""Generate and submit Slurm scripts for the freezing and fine-tuning buffer ablation of the planning agents
+(offline-to-online fql_plan, iql_plan, and td3_plan).
 
-For each (configuration, arm, seed) in the cartesian product, one script is written to
-slurm_scripts/generated/<sweep_name>/. Each job trains fql_plan from scratch (offline_steps offline + the configuration's
-online steps, with utd_ratio updates per online step). Online data are collected and evaluations are run with the planner
-(H=plan_horizon, N=plan_samples). The arms only differ in online fine-tuning:
-- combined*: all networks are trained on the combined buffer (offline dataset + online data), optionally with some
-  networks frozen (--agent.freeze_*_online). combined_no-plan acts with the one-step policy (H=0, N=1, as in FQL)
-  instead of the planner, and combined_no-rollout picks the best of 32 one-step-policy actions by Q (H=0, N=32).
-- online / online_wu*: all networks (including the dynamics model) are trained only on online data, optionally after a
-  warm start (--warmup_steps) that only collects data. The warm start counts toward the online steps. online_frz-*
-  instead freeze some networks (--agent.freeze_*_online) and train the others only on online data, and
-  online_no-plan and online_no-rollout act like combined_no-plan and combined_no-rollout.
-- mixed_*: some networks are trained only on online data and the others on the combined buffer.
-- balanced*: RLPD-style sampling (--balanced_sampling); every batch of all networks is half offline dataset, half
-  online data. balanced_utd4 also uses 4 updates per online step. balanced_anc-<ep|tr>-<pct>pct samples the offline
-  half only from a fixed anchor with <pct>% of the offline dataset's episodes (ep) or transitions (tr)
-  (--anchor_fraction, --anchor_unit).
+Each (agent, configuration, seed) has two stages:
+1. One offline job trains all networks on the offline dataset for offline_steps steps and saves checkpoints. At every
+   evaluation step, it evaluates the same networks in each of the modes (see get_plan_modes): with the default planner
+   (eval.csv), without planning (eval_no-plan.csv), and without rollouts (eval_no-rollout.csv).
+2. One online job per arm resumes from the offline job's last checkpoint and trains for the configuration's online steps.
+   Slurm starts it only after the offline job succeeds (--dependency=afterok), and cancels it if the offline job fails.
+   Its logs start with the offline job's: train.csv, and the evaluations in the arm's own mode. All arms with the same
+   mode thus have exactly the same offline curve.
 
-Each (configuration, arm) gets its own run group, <run_group_prefix>_<env>[_a<alpha>_g<discount>][_<N>on]_<arm>, so
-that its seeds are grouped together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B. An environment can
-appear in CONFIGS several times with different (alpha, discount, online steps). The _a<alpha>_g<discount> part is left
-out only for the environment's pair in UNSUFFIXED_HPARAMS, and the _<N>on part (e.g., _3mon) only for
-BASE_ONLINE_STEPS online steps (the runs from before these could differ per configuration).
+The arms are <buffer>[_<variant>] for each buffer and variant in the agent's VARIANTS:
+- Buffer: 'combined' trains all networks on the offline dataset and the online data, and 'online' only on the online data.
+- Variant: frz-* freezes some networks during online fine-tuning (--agent.freeze_*_online), no-plan acts with the policy
+  instead of the planner (H=0, N=1), and no-rollout picks the best of plan_samples policy actions by Q, without the
+  dynamics model (H=0, N=plan_samples). Both apply to evaluation and online data collection.
 
-Each job's replay buffer holds the offline dataset and all of its online data (--buffer_size, from DATASET_SIZES), and
-jobs with more than BASE_ONLINE_STEPS online steps get the Slurm resources of LONG_JOB_RESOURCES.
+iql_plan and td3_plan start with a warm start (WARMUP_STEPS) that only collects data, for both buffers, and add Gaussian
+noise to the collected actions (COLLECTION_TEMPERATURES). The warm start counts toward the online steps.
+
+Scripts are written to slurm_scripts/generated/<sweep_name>/. The run groups are
+<run_group_prefix>_<agent>_<env>_a<alpha>_g<discount>[_<N>on]_<arm> (or ..._g<discount>_offline for the offline job), so
+that seeds are grouped together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B. The _<N>on part (e.g.,
+_3mon) is left out for DEFAULT_ONLINE_STEPS online steps.
+
+Jobs that already completed, or are pending or running, are skipped, so running the script again only submits what is
+missing (and reuses the offline runs). Jobs use the code in the repository at the time they start, so do not edit it while
+jobs are pending.
 
 Example:
     python submit_freeze_and_buffer_sweep.py --dry_run
@@ -43,24 +45,31 @@ from utils.sweep_utils import (
     get_env_extra_flags,
     get_env_tag,
     get_exclude_directive,
-    get_queued_job_names,
+    get_queued_jobs,
 )
 
 FLAGS = flags.FLAGS
 
+flags.DEFINE_list('agents', ['fql_plan', 'iql_plan', 'td3_plan'], 'Agents to run (keys of CONFIGS).')
 flags.DEFINE_list('seeds', ['0'], 'Training seeds.')
-flags.DEFINE_string('agent', 'agents/fql_plan.py', 'Agent config file (--agent).')
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of offline steps.')
-flags.DEFINE_integer('utd_ratio', 1, 'Update-to-data ratio during online fine-tuning (unless the arm sets its own).')
+flags.DEFINE_integer(
+    'online_steps', None, 'Number of online steps of all configurations (default: see get_online_steps).'
+)
+flags.DEFINE_integer('warmup_steps', None, 'Warm start steps of the agents in WARMUP_STEPS (default: their value there).')
+flags.DEFINE_integer('utd_ratio', 1, 'Update-to-data ratio during online fine-tuning.')
 flags.DEFINE_integer('plan_horizon', 10, 'Planning horizon H for online data collection and evaluation.')
 flags.DEFINE_integer('plan_samples', 32, 'Number of planning candidates N for online data collection and evaluation.')
+flags.DEFINE_integer(
+    'offline_save_interval', 100000, 'Checkpoint interval of the offline jobs (must divide --offline_steps).'
+)
 flags.DEFINE_string('run_group_prefix', 'freeze-buffer', 'Prefix of the run groups.')
 flags.DEFINE_string(
     'extra_flags', '', 'Additional flags passed to main.py in every job (e.g., "--eval_interval=200000").'
 )
 flags.DEFINE_string(
     'sweep_name',
-    'freeze_and_buffer_sweep',
+    'freeze_and_buffer_shared_sweep',
     'Name of the sweep: folder of the generated scripts (slurm_scripts/generated/<sweep_name>/) and of the runs '
     '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
 )
@@ -68,50 +77,45 @@ flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without s
 flags.DEFINE_bool(
     'force',
     False,
-    'Whether to also submit jobs that already completed (a run of the seed with timing.json in the run group) or that '
-    'are pending or running in Slurm (a job with the same name). Otherwise, these jobs are skipped.',
+    'Whether to also submit jobs (including offline jobs) that already completed (a run of the seed with timing.json in '
+    'the run group) or that are pending or running in Slurm (a job with the same name). Otherwise, these are skipped.',
 )
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# (environment, alpha, discount[, online steps]). Without online steps, a configuration uses the environment's online
-# steps in ENV_ONLINE_STEPS, or DEFAULT_ONLINE_STEPS if the environment is not there.
-# Environment-specific flags (e.g., q_agg) come from ENV_EXTRA_FLAGS in utils/sweep_utils.py, except --buffer_size,
-# which this script sets from DATASET_SIZES and the online steps.
-CONFIGS = [
-    ('cube-double-play-singletask-task1-v0', '1000', '0.995'),
-    ('cube-double-play-singletask-task2-v0', '1000', '0.995'),
-    ('cube-double-play-singletask-task3-v0', '1000', '0.995'),
-    ('cube-double-play-singletask-task4-v0', '1000', '0.995'),
-    ('cube-double-play-singletask-task5-v0', '1000', '0.995'),
-    # ('cube-triple-play-singletask-task1-v0', '300', '0.99'),
-    # ('cube-triple-play-singletask-task2-v0', '300', '0.99'),
-    # ('cube-triple-play-singletask-task3-v0', '300', '0.99'),
-    ('antmaze-large-navigate-singletask-task1-v0', '10', '0.995'),
-    ('antmaze-large-navigate-singletask-task2-v0', '10', '0.995'),
-    ('antmaze-large-navigate-singletask-task3-v0', '10', '0.995'),
-    ('antmaze-large-navigate-singletask-task4-v0', '10', '0.995'),
-    ('antmaze-large-navigate-singletask-task5-v0', '10', '0.995'),
-]
-
-# Environment -> the (alpha, discount) whose run groups and script names have no _a<alpha>_g<discount> part. These are
-# the pairs that were run before an environment could appear in CONFIGS with several pairs, so that their existing runs
-# keep their names. Do not change these: a changed pair would be named like (and mixed up with) the existing runs.
-# Every other pair, including any pair of an environment not listed here, gets the _a<alpha>_g<discount> part.
-UNSUFFIXED_HPARAMS = {
-    'cube-double-play-singletask-task1-v0': ('3000', '0.99'),
-    'cube-double-play-singletask-task2-v0': ('1000', '0.99'),
-    'cube-triple-play-singletask-task1-v0': ('300', '0.99'),
-    'antmaze-large-navigate-singletask-task1-v0': ('10', '0.99'),
-    'antmaze-large-navigate-singletask-task2-v0': ('100', '0.995'),
+# Agent -> configurations (environment, alpha, discount). Environment-specific flags (e.g., q_agg and network sizes) come
+# from utils/sweep_utils.py, except --buffer_size, which this script sets from DATASET_SIZES and the online steps.
+CONFIGS = {
+    'fql_plan': [
+        ('antmaze-large-navigate-singletask-task1-v0', '10', '0.995'),
+        ('cube-double-play-singletask-task2-v0', '1000', '0.995'),
+    ],
+    'iql_plan': [
+        ('antmaze-large-navigate-singletask-task1-v0', '0.03', '0.99'),
+        ('cube-double-play-singletask-task2-v0', '0.3', '0.99'),
+    ],
+    'td3_plan': [
+        ('antmaze-large-navigate-singletask-task1-v0', '3', '0.99'),
+        ('cube-double-play-singletask-task2-v0', '100', '0.99'),
+    ],
 }
 
-# Online steps of the runs from before the online steps could differ per configuration. Configurations with these online
-# steps have no _<N>on part in their names, so that the existing runs keep their names. Do not change this.
-BASE_ONLINE_STEPS = 1000000
+# Agent -> flags passed to main.py in all of its jobs.
+AGENT_FLAGS = {
+    'fql_plan': [],
+    'iql_plan': ['--agent.actor_loss=ddpgbc'],
+    'td3_plan': [],
+}
 
-# Online steps (including warm start steps) of the configurations without their own: the environment's in
-# ENV_ONLINE_STEPS ({environment name pattern: online steps}, shell-style wildcards), or DEFAULT_ONLINE_STEPS.
+# Agent -> --collection_temperature, which multiplies the agent's own noise std (1 for iql_plan with const_std=True, and
+# actor_noise=0.2 for td3_plan). Both give a std of 0.1, during and after the warm start. fql_plan has no such noise.
+COLLECTION_TEMPERATURES = {'iql_plan': '0.1', 'td3_plan': '0.5'}
+
+# Agent -> number of initial online steps that only collect data (0 for agents that are not listed).
+WARMUP_STEPS = {'iql_plan': 40000, 'td3_plan': 40000}
+
+# Online steps (including warm start steps) of the environments in ENV_ONLINE_STEPS ({environment name pattern: online
+# steps}, shell-style wildcards), and of all others.
 DEFAULT_ONLINE_STEPS = 1000000
 ENV_ONLINE_STEPS = {
     'cube-triple-play-*': 3000000,
@@ -127,76 +131,58 @@ DATASET_SIZES = {
 # Default --buffer_size of main.py. --buffer_size is passed only when a job needs a larger buffer.
 DEFAULT_BUFFER_SIZE = 2000000
 
-# Slurm resources of jobs with more than BASE_ONLINE_STEPS online steps (others get DEFAULT_JOB_RESOURCES). A run of
-# cube-triple-play-task2 with 1M offline and 3M online steps took about 30 h.
+# Slurm resources of jobs with more than DEFAULT_ONLINE_STEPS online steps (others get DEFAULT_JOB_RESOURCES).
 DEFAULT_JOB_RESOURCES = {'time': '48:00:00', 'mem': '32G'}
 LONG_JOB_RESOURCES = {'time': '96:00:00', 'mem': '64G'}
 
-# Trains all networks (actor, BC flow, critic, and dynamics model) only on online data during online fine-tuning.
-ONLINE_BUFFER_FLAGS = [
-    '--actor_finetuning_buffer=online',
-    '--bc_finetuning_buffer=online',
-    '--critic_finetuning_buffer=online',
-    '--dynamics_finetuning_buffer=online',
-]
-
-# Arm name -> flags passed to main.py. An arm's --utd_ratio replaces the --utd_ratio of this script.
-ARMS = {
-    'combined': [],
-    'combined_frz-bc': ['--agent.freeze_bc_online=True'],
-    'combined_frz-dyn': ['--agent.freeze_dynamics_online=True'],
-    'combined_frz-bc-dyn': ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
-    'combined_frz-critic': ['--agent.freeze_critic_online=True'],
-    'combined_frz-actor': ['--agent.freeze_actor_online=True'],
-    # Default FQL behavior: no planner for data collection and evaluation (H=0, N=1). The dynamics model is still
-    # trained, but it never affects the actions, and its loss does not change the FQL updates.
-    'combined_no-plan': [],
-    # Best-of-N by Q without model rollouts (H=0, N=32): the planner scores N one-step-policy actions with Q(s, a) and
-    # takes the best one, so the dynamics model never affects the actions.
-    'combined_no-rollout': [],
-    'online': ONLINE_BUFFER_FLAGS,
-    # Online data only for the networks that are not frozen during online fine-tuning.
-    'online_frz-bc': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True'],
-    'online_frz-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_dynamics_online=True'],
-    'online_frz-bc-dyn': ONLINE_BUFFER_FLAGS + ['--agent.freeze_bc_online=True', '--agent.freeze_dynamics_online=True'],
-    'online_frz-critic': ONLINE_BUFFER_FLAGS + ['--agent.freeze_critic_online=True'],
-    'online_frz-actor': ONLINE_BUFFER_FLAGS + ['--agent.freeze_actor_online=True'],
-    # Like combined_no-plan and combined_no-rollout (see ARM_PLAN_SETTINGS), with online data only.
-    'online_no-plan': ONLINE_BUFFER_FLAGS,
-    'online_no-rollout': ONLINE_BUFFER_FLAGS,
-    # **{f'online_wu{k}k': ONLINE_BUFFER_FLAGS + [f'--warmup_steps={k * 1000}'] for k in [5, 10, 20, 40, 80, 160, 320]},
-    # Actor and critic on online data only; BC flow and dynamics model on the combined buffer.
-    # 'mixed_online-ac': [
-    #     '--actor_finetuning_buffer=online',
-    #     '--critic_finetuning_buffer=online',
-    #     '--bc_finetuning_buffer=combined',
-    #     '--dynamics_finetuning_buffer=combined',
-    # ],
-    # Dynamics model on online data only; actor, BC flow, and critic on the combined buffer.
-    # 'mixed_online-dyn': ['--dynamics_finetuning_buffer=online'],
-    # RLPD-style sampling: every batch (of all networks) is half offline dataset, half online data.
-    # 'balanced': ['--balanced_sampling=1'],
-    # 'balanced_utd4': ['--balanced_sampling=1', '--utd_ratio=4'],
-    # RLPD-style sampling whose offline half comes from a fixed anchor subset of the offline dataset (chosen with the
-    # seed): <pct>% of its episodes (ep) or transitions (tr). The names are short so that run groups fit in 64 characters
-    # and so are also added as W&B tags (setup_wandb leaves out longer tags).
-    # **{
-    #     f'balanced_anc-{unit[:2]}-{pct}pct': [
-    #         '--balanced_sampling=1',
-    #         f'--anchor_fraction={pct / 100}',
-    #         f'--anchor_unit={unit}',
-    #     ]
-    #     for unit in ['episodes', 'transitions']
-    #     for pct in [1, 3, 10, 30]
-    # },
+# Buffer name -> flags. Agents other than fql_plan use the actor's buffer for all networks, but the flags have to agree.
+BUFFERS = {
+    buffer: [f'--{network}_finetuning_buffer={buffer}' for network in ['actor', 'bc', 'critic', 'dynamics']]
+    for buffer in ['combined', 'online']
 }
-# Arms with their own (planning horizon H, number of candidates N) instead of (--plan_horizon, --plan_samples). With
-# (0, 1), the arm acts with the one-step policy instead of the planner.
-ARM_PLAN_SETTINGS = {
-    'combined_no-plan': (0, 1),
-    'combined_no-rollout': (0, 32),
-    'online_no-plan': (0, 1),
-    'online_no-rollout': (0, 32),
+
+
+def freeze(*networks):
+    """Return the flags that freeze the networks during online fine-tuning."""
+    return [f'--agent.freeze_{network}_online=True' for network in networks]
+
+
+# Agent -> variant name -> flags ('': the default planner with nothing frozen). Freezing a critic or td3_plan's actor also
+# freezes its target network.
+VARIANTS = {
+    'fql_plan': {
+        '': [],
+        'frz-critic': freeze('critic'),
+        'frz-actor': freeze('actor'),
+        'frz-bc': freeze('bc'),
+        'frz-dyn': freeze('dynamics'),
+        'frz-bc-dyn': freeze('bc', 'dynamics'),
+        'frz-fql': freeze('bc', 'actor', 'critic'),  # Only the dynamics model is trained.
+        'no-plan': [],
+        'no-plan_frz-bc': freeze('bc'),
+        'no-rollout': [],
+        'no-rollout_frz-bc': freeze('bc'),
+    },
+    'iql_plan': {
+        '': [],
+        # The value network (V) is still trained, but only the critic's loss uses it, so this acts like freezing both.
+        'frz-critic': freeze('critic'),
+        'frz-actor': freeze('actor'),
+        'frz-v': freeze('value'),
+        'frz-dyn': freeze('dynamics'),
+        'frz-iql': freeze('actor', 'critic', 'value'),  # Only the dynamics model is trained.
+        'no-plan': [],
+        'no-rollout': [],
+    },
+    'td3_plan': {
+        '': [],
+        'frz-critic': freeze('critic'),
+        'frz-actor': freeze('actor'),
+        'frz-dyn': freeze('dynamics'),
+        'frz-td3bc': freeze('actor', 'critic'),  # Only the dynamics model is trained.
+        'no-plan': [],
+        'no-rollout': [],
+    },
 }
 
 SCRIPT_TEMPLATE = """#!/bin/bash
@@ -233,42 +219,52 @@ export LD_LIBRARY_PATH=$HOME/.mujoco/mujoco210/bin  # MuJoCo 2.1.0 for mujoco_py
 export MUJOCO_PY_FORCE_CPU=1  # Use mujoco_py's CPU build on GPU nodes (only D4RL physics needs it; no rendering)
 export TMPDIR=/cs/data/people/svangaru/tmp  # Node-local /ltmp can be full
 mkdir -p "$TMPDIR"
-python main.py \\
-    --agent={agent} \\
-    --env_name={env_name} \\
-    --offline_steps={offline_steps} \\
-    --online_steps={online_steps} \\
-    --utd_ratio={utd_ratio} \\
-    --agent.alpha={alpha} \\
-    --agent.discount={discount} \\
-    --agent.plan_horizon={plan_horizon} \\
-    --agent.plan_samples={plan_samples} \\{planner_flags}
-    --save_subdir=sweeps/{sweep_name} \\
-    --run_group={run_group} \\
-    --seed={seed}{extra_flags}
+{find_checkpoint}python main.py \\
+    {main_flags}
+"""
+
+# Part of the online jobs' scripts that finds the offline run. A requeued offline job has several run folders, so only a
+# completed one (with timing.json, as in find_completed_run) is used. It waits for up to 2 minutes, since a file that was
+# just written on another node may not be visible yet.
+FIND_CHECKPOINT_TEMPLATE = """
+# Find the completed offline run to resume from.
+for _ in $(seq 12); do
+    TIMING_PATH=$(ls -d {offline_run_pattern}/timing.json 2>/dev/null | head -n 1)
+    [ -n "$TIMING_PATH" ] && break
+    sleep 10
+done
+if [ -z "$TIMING_PATH" ]; then
+    echo "No completed offline run matches {offline_run_pattern}" >&2
+    exit 1
+fi
+RESTORE_PATH=$(dirname "$TIMING_PATH")
+echo "Resuming from $RESTORE_PATH"
+
 """
 
 
-def get_default_online_steps(env_name):
-    """Return the online steps of the environment's configurations without their own: the environment's in
-    ENV_ONLINE_STEPS, or DEFAULT_ONLINE_STEPS."""
+def get_online_steps(env_name):
+    """Return the online steps in the environment: --online_steps, or its steps in ENV_ONLINE_STEPS, or
+    DEFAULT_ONLINE_STEPS."""
+    if FLAGS.online_steps is not None:
+        return FLAGS.online_steps
     steps = [steps for pattern, steps in ENV_ONLINE_STEPS.items() if fnmatch.fnmatch(env_name, pattern)]
     assert len(steps) <= 1, f'{env_name} matches more than one pattern of ENV_ONLINE_STEPS.'
     return steps[0] if steps else DEFAULT_ONLINE_STEPS
 
 
-def get_configs():
-    """Return CONFIGS as (environment, alpha, discount, online steps), filling in the online steps where none is given
-    (see get_default_online_steps)."""
-    configs = []
-    for config in CONFIGS:
-        assert len(config) in (3, 4), f'A configuration must be (env, alpha, discount[, online steps]): {config}'
-        env_name, alpha, discount = config[:3]
-        online_steps = int(config[3]) if len(config) == 4 else get_default_online_steps(env_name)
-        float(alpha), float(discount)  # Check that the hyperparameters are numbers.
-        assert online_steps > 0, f'The arms only differ in online fine-tuning (online steps must be positive): {config}'
-        configs.append((env_name, alpha, discount, online_steps))
-    return configs
+def get_warmup_steps(agent_name):
+    """Return the warm start steps of the agent (--warmup_steps replaces those in WARMUP_STEPS)."""
+    if agent_name in WARMUP_STEPS and FLAGS.warmup_steps is not None:
+        return FLAGS.warmup_steps
+    return WARMUP_STEPS.get(agent_name, 0)
+
+
+def get_buffer_size(env_name, online_steps):
+    """Return the replay buffer size that holds the environment's offline dataset and all online data."""
+    sizes = [size for pattern, size in DATASET_SIZES.items() if fnmatch.fnmatch(env_name, pattern)]
+    assert len(sizes) == 1, f'{env_name} must match exactly one pattern of DATASET_SIZES (matches {len(sizes)}).'
+    return max(DEFAULT_BUFFER_SIZE, sizes[0] + online_steps)
 
 
 def format_steps(steps):
@@ -280,143 +276,230 @@ def format_steps(steps):
     return str(steps)
 
 
-def get_config_name(env_name, alpha, discount, online_steps):
-    """Return the configuration's part of its run groups and script names: <env>[_a<alpha>_g<discount>][_<N>on]."""
-    config_name = get_env_tag(env_name)
-    unsuffixed = UNSUFFIXED_HPARAMS.get(env_name)
-    if unsuffixed is None or (float(alpha), float(discount)) != tuple(map(float, unsuffixed)):
-        config_name += f'_a{alpha}_g{discount}'
-    if online_steps != BASE_ONLINE_STEPS:
-        config_name += f'_{format_steps(online_steps)}on'
-    return config_name
+def get_plan_modes():
+    """Return {mode: (planning horizon H, number of candidates N)}, where '' is the default planner."""
+    return {
+        '': (FLAGS.plan_horizon, FLAGS.plan_samples),
+        'no-plan': (0, 1),
+        'no-rollout': (0, FLAGS.plan_samples),
+    }
 
 
-def get_buffer_size(env_name, online_steps):
-    """Return the replay buffer size that holds the environment's offline dataset and all online data."""
-    sizes = [size for pattern, size in DATASET_SIZES.items() if fnmatch.fnmatch(env_name, pattern)]
-    assert len(sizes) == 1, f'{env_name} must match exactly one pattern of DATASET_SIZES (matches {len(sizes)}).'
-    return max(DEFAULT_BUFFER_SIZE, sizes[0] + online_steps)
+def get_plan_mode(variant):
+    """Return the variant's mode (a key of get_plan_modes): the part before '_', unless it is a frz-* variant."""
+    mode = variant.split('_')[0]
+    return mode if mode in get_plan_modes() else ''
 
 
-def check_run_config(run_dir, alpha, discount, online_steps):
-    """Raise an error if the run in run_dir (from its flags.json) was trained with a different alpha, discount, offline
-    steps, or online steps than the job whose run group it is in."""
-    flags_path = os.path.join(run_dir, 'flags.json')
-    if not os.path.exists(flags_path):
-        return
-    with open(flags_path, 'r') as f:
+def get_run_group_dir(run_group):
+    return os.path.join(REPO_DIR, 'exp', 'fql', 'sweeps', FLAGS.sweep_name, run_group)
+
+
+def check_run_config(run_dir, expected):
+    """Raise an error if the settings of the run in run_dir (from its flags.json) differ from the expected ones, which
+    are given as {flag name: value}, with 'agent.<name>' for agent settings."""
+    with open(os.path.join(run_dir, 'flags.json'), 'r') as f:
         run_flags = json.load(f)
-    agent_config = run_flags.get('agent', {})
-    run_values = {
-        'alpha': agent_config.get('alpha'),
-        'discount': agent_config.get('discount'),
-        'offline_steps': run_flags.get('offline_steps'),
-        'online_steps': run_flags.get('online_steps'),
-    }
-    job_values = {
-        'alpha': float(alpha),
-        'discount': float(discount),
-        'offline_steps': FLAGS.offline_steps,
-        'online_steps': online_steps,
-    }
-    if run_values != job_values:
-        raise ValueError(
-            f'{run_dir} was trained with {run_values}, but this job (with the same run group) is for {job_values}. '
-            'Check UNSUFFIXED_HPARAMS, BASE_ONLINE_STEPS, and --offline_steps.'
-        )
+    for name, value in expected.items():
+        run_value = run_flags['agent'].get(name[len('agent.') :]) if name.startswith('agent.') else run_flags.get(name)
+        if run_value != value:
+            raise ValueError(
+                f'{run_dir} was run with {name}={run_value}, but this sweep (with the same run group) needs {value}. Use '
+                'another --sweep_name.'
+            )
+
+
+def write_script(script_path, main_flags, resources, find_checkpoint=''):
+    """Write the Slurm script that runs main.py with the flags."""
+    if os.path.exists(script_path):
+        logging.warning('Overwriting existing script %s.', script_path)
+    script = SCRIPT_TEMPLATE.format(
+        exclude_directive=get_exclude_directive(),
+        repo_dir=REPO_DIR,
+        find_checkpoint=find_checkpoint,
+        main_flags=' \\\n    '.join(main_flags),
+        **resources,
+    )
+    with open(script_path, 'w') as f:
+        f.write(script)
+    os.chmod(script_path, 0o755)
+
+
+def submit(script_path, dependency=None):
+    """Submit the script with sbatch and return its job ID (None in a dry run). With a dependency (a job ID), the job only
+    starts after that job succeeds, and is cancelled if that job fails."""
+    dependency_note = '' if dependency is None else f' [after job {dependency}]'
+    if FLAGS.dry_run:
+        print(f'[dry run] {script_path}{dependency_note}')
+        return None
+    args = ['sbatch', '--parsable']
+    if dependency is not None:
+        args += [f'--dependency=afterok:{dependency}', '--kill-on-invalid-dep=yes']
+    result = subprocess.run([*args, script_path], check=True, capture_output=True, text=True)
+    job_id = int(result.stdout.strip().split(';')[0])  # <job ID>[;<cluster>]
+    print(f'Submitted job {job_id}{dependency_note} ({script_path})')
+    return job_id
 
 
 def main(_):
-    configs = get_configs()
-    config_names = [get_config_name(*config) for config in configs]
-    assert len(set(config_names)) == len(config_names), f'A configuration appears more than once: {config_names}'
-    for env_name, _, _, online_steps in configs:
-        get_buffer_size(env_name, online_steps)  # Check that the dataset size is known.
-    min_online_steps = min(online_steps for _, _, _, online_steps in configs)
-    for arm_name, arm_flags in ARMS.items():
-        for flag in arm_flags:
-            if flag.startswith('--warmup_steps='):
-                warmup_steps = int(flag.split('=')[1])
-                assert warmup_steps < min_online_steps, f'Arm {arm_name} warms up for all online steps.'
+    for agent_name in FLAGS.agents:
+        assert agent_name in CONFIGS, f'Unknown agent {agent_name} (supported: {list(CONFIGS)}).'
+        for env_name, _, _ in CONFIGS[agent_name]:
+            assert get_warmup_steps(agent_name) < get_online_steps(env_name), 'The warm start must end before training.'
+    assert FLAGS.offline_steps % FLAGS.offline_save_interval == 0, (
+        '--offline_save_interval must divide --offline_steps, so that the last step has a checkpoint.'
+    )
 
-    agent_name = os.path.splitext(os.path.basename(FLAGS.agent))[0]
     script_dir = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', FLAGS.sweep_name)
     os.makedirs(script_dir, exist_ok=True)
     if not FLAGS.dry_run:
         os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
 
-    queued_job_names = set() if FLAGS.force else get_queued_job_names()
-    jobs = list(itertools.product(configs, ARMS.items(), FLAGS.seeds))
-    num_skipped = 0
-    for (env_name, alpha, discount, online_steps), (arm_name, arm_flags), seed in jobs:
-        config_name = get_config_name(env_name, alpha, discount, online_steps)
-        run_group = f'{FLAGS.run_group_prefix}_{config_name}_{arm_name}'
-        script_name = f'train_{agent_name}_{config_name}_{arm_name}_sd{seed}.sh'
-        script_path = os.path.join(script_dir, script_name)
+    queued_jobs = {} if FLAGS.force else get_queued_jobs()
+    counts = dict(offline=0, online=0, skipped=0)
 
-        # Skip jobs that already completed or are pending or running (unless --force).
-        if not FLAGS.force:
-            run_group_dir = os.path.join(REPO_DIR, 'exp', 'fql', 'sweeps', FLAGS.sweep_name, run_group)
-            completed_run = find_completed_run(run_group_dir, seed)
-            if completed_run is not None:
-                check_run_config(completed_run, alpha, discount, online_steps)
-                print(f'[skip: completed] {script_name} ({completed_run})')
-                num_skipped += 1
-                continue
-            if script_name in queued_job_names:
-                print(f'[skip: pending or running] {script_name}')
-                num_skipped += 1
-                continue
-
-        if os.path.exists(script_path):
-            logging.warning('Overwriting existing script %s.', script_path)
-
-        arm_utd_flags = [flag for flag in arm_flags if flag.startswith('--utd_ratio=')]
-        utd_ratio = arm_utd_flags[-1].split('=')[1] if arm_utd_flags else FLAGS.utd_ratio
-        arm_flags = [flag for flag in arm_flags if not flag.startswith('--utd_ratio=')]
-        # This script sets --buffer_size itself (from DATASET_SIZES), instead of ENV_EXTRA_FLAGS. --extra_flags come
-        # last, so they can still override it.
-        env_flags = [
-            flag for flag in get_env_extra_flags(env_name, agent_name) if not flag.startswith('--buffer_size=')
-        ]
-        buffer_size = get_buffer_size(env_name, online_steps)
-        buffer_flags = [f'--buffer_size={buffer_size}'] if buffer_size > DEFAULT_BUFFER_SIZE else []
-        extra_flags = arm_flags + env_flags + buffer_flags + FLAGS.extra_flags.split()
-        resources = LONG_JOB_RESOURCES if online_steps > BASE_ONLINE_STEPS else DEFAULT_JOB_RESOURCES
-        plan_horizon, plan_samples = ARM_PLAN_SETTINGS.get(arm_name, (FLAGS.plan_horizon, FLAGS.plan_samples))
-        use_planner = (plan_horizon, plan_samples) != (0, 1)
-        script = SCRIPT_TEMPLATE.format(
-            exclude_directive=get_exclude_directive(),
-            repo_dir=REPO_DIR,
-            time=resources['time'],
-            mem=resources['mem'],
-            agent=FLAGS.agent,
-            env_name=env_name,
-            offline_steps=FLAGS.offline_steps,
-            online_steps=online_steps,
-            utd_ratio=utd_ratio,
-            alpha=alpha,
-            discount=discount,
-            plan_horizon=plan_horizon,
-            plan_samples=plan_samples,
-            planner_flags='\n    --collect_with_planner \\\n    --eval_with_planner \\' if use_planner else '',
-            sweep_name=FLAGS.sweep_name,
-            run_group=run_group,
-            seed=seed,
-            extra_flags=''.join(f' \\\n    {flag}' for flag in extra_flags),
-        )
-        with open(script_path, 'w') as f:
-            f.write(script)
-        os.chmod(script_path, 0o755)
-
-        if FLAGS.dry_run:
-            print(f'[dry run] {script_path}')
+    def find_existing(script_name, run_group, seed, expected):
+        """Return (completed run folder or None, ID of the pending or running job or None), and report them."""
+        if FLAGS.force:
+            return None, None
+        completed_run = find_completed_run(get_run_group_dir(run_group), seed)
+        job_id = queued_jobs.get(script_name)
+        if completed_run is not None:
+            check_run_config(completed_run, expected)
+            print(f'[skip: completed] {script_name} ({completed_run})')
+        elif job_id is not None:
+            print(f'[skip: pending or running] {script_name} (job {job_id})')
         else:
-            result = subprocess.run(['sbatch', script_path], check=True, capture_output=True, text=True)
-            print(f'{result.stdout.strip()} ({script_path})')
+            return None, None
+        counts['skipped'] += 1
+        return completed_run, job_id
 
-    num_jobs = len(jobs) - num_skipped
-    print(f'{num_jobs} jobs {"written" if FLAGS.dry_run else "submitted"}, {num_skipped} skipped (of {len(jobs)}).')
+    jobs = [(agent_name, *config) for agent_name in FLAGS.agents for config in CONFIGS[agent_name]]
+    for (agent_name, env_name, alpha, discount), seed in itertools.product(jobs, FLAGS.seeds):
+        online_steps = get_online_steps(env_name)
+        warmup_steps = get_warmup_steps(agent_name)
+        buffer_size = get_buffer_size(env_name, online_steps)
+        config_name = f'{agent_name}_{get_env_tag(env_name)}_a{alpha}_g{discount}'
+
+        # Flags and expected settings of both the offline and the online jobs.
+        common_flags = [
+            f'--agent=agents/{agent_name}.py',
+            f'--env_name={env_name}',
+            f'--seed={seed}',
+            f'--save_subdir=sweeps/{FLAGS.sweep_name}',
+            f'--offline_steps={FLAGS.offline_steps}',
+            f'--agent.alpha={alpha}',
+            f'--agent.discount={discount}',
+            *AGENT_FLAGS[agent_name],
+            *(f for f in get_env_extra_flags(env_name, agent_name) if not f.startswith('--buffer_size=')),
+        ]
+        expected = {
+            'agent.agent_name': agent_name,
+            'env_name': env_name,
+            'offline_steps': FLAGS.offline_steps,
+            'agent.alpha': float(alpha),
+            'agent.discount': float(discount),
+        }
+        if agent_name in COLLECTION_TEMPERATURES:
+            common_flags.append(f'--collection_temperature={COLLECTION_TEMPERATURES[agent_name]}')
+            expected['collection_temperature'] = float(COLLECTION_TEMPERATURES[agent_name])
+
+        # Stage 1: offline job, evaluated in all modes.
+        extra_evals = [f'{mode}:{h}:{n}' for mode, (h, n) in get_plan_modes().items() if mode]
+        offline_group = f'{FLAGS.run_group_prefix}_{config_name}_offline'
+        script_name = f'train_{config_name}_offline_sd{seed}.sh'
+        offline_expected = {
+            **expected,
+            'online_steps': 0,
+            'extra_evals': extra_evals,
+            'agent.plan_horizon': FLAGS.plan_horizon,
+            'agent.plan_samples': FLAGS.plan_samples,
+        }
+        offline_run, offline_job_id = find_existing(script_name, offline_group, seed, offline_expected)
+        if offline_run is None and offline_job_id is None:
+            script_path = os.path.join(script_dir, script_name)
+            write_script(
+                script_path,
+                [
+                    *common_flags,
+                    f'--run_group={offline_group}',
+                    f'--agent.plan_horizon={FLAGS.plan_horizon}',
+                    f'--agent.plan_samples={FLAGS.plan_samples}',
+                    '--eval_with_planner',
+                    f'--extra_evals={",".join(extra_evals)}',
+                    *FLAGS.extra_flags.split(),
+                    # These come after --extra_flags, since the online jobs depend on them.
+                    '--online_steps=0',
+                    f'--save_interval={FLAGS.offline_save_interval}',
+                ],
+                DEFAULT_JOB_RESOURCES,
+            )
+            offline_job_id = submit(script_path)
+            counts['offline'] += 1
+
+        # Folder of the offline run, which is only known if the run has completed. Otherwise, it is found when the online
+        # job starts, from the ID of the offline job (or from any completed run of the seed in a dry run).
+        if offline_run is not None:
+            offline_run_pattern = offline_run
+            dependency = None
+        else:
+            job_part = '*' if offline_job_id is None else f'*_job{offline_job_id}'
+            offline_run_pattern = os.path.join(get_run_group_dir(offline_group), f'{job_part}_sd{int(seed):03d}')
+            dependency = '<offline job>' if offline_job_id is None else offline_job_id
+
+        # Stage 2: one online job per arm.
+        online_config_name = config_name
+        if online_steps != DEFAULT_ONLINE_STEPS:
+            online_config_name += f'_{format_steps(online_steps)}on'
+        for (buffer, buffer_flags), (variant, variant_flags) in itertools.product(
+            BUFFERS.items(), VARIANTS[agent_name].items()
+        ):
+            arm_name = f'{buffer}_{variant}' if variant else buffer
+            run_group = f'{FLAGS.run_group_prefix}_{online_config_name}_{arm_name}'
+            script_name = f'train_{online_config_name}_{arm_name}_sd{seed}.sh'
+            plan_mode = get_plan_mode(variant)
+            plan_horizon, plan_samples = get_plan_modes()[plan_mode]
+            arm_expected = {
+                **expected,
+                'online_steps': online_steps,
+                'warmup_steps': warmup_steps,
+                'agent.plan_horizon': plan_horizon,
+                'agent.plan_samples': plan_samples,
+            }
+            if find_existing(script_name, run_group, seed, arm_expected) != (None, None):
+                continue
+
+            script_path = os.path.join(script_dir, script_name)
+            use_planner = (plan_horizon, plan_samples) != (0, 1)
+            write_script(
+                script_path,
+                [
+                    *common_flags,
+                    f'--run_group={run_group}',
+                    f'--online_steps={online_steps}',
+                    f'--warmup_steps={warmup_steps}',
+                    f'--utd_ratio={FLAGS.utd_ratio}',
+                    f'--agent.plan_horizon={plan_horizon}',
+                    f'--agent.plan_samples={plan_samples}',
+                    *(['--collect_with_planner', '--eval_with_planner'] if use_planner else []),
+                    *buffer_flags,
+                    *variant_flags,
+                    *([f'--buffer_size={buffer_size}'] if buffer_size > DEFAULT_BUFFER_SIZE else []),
+                    *FLAGS.extra_flags.split(),
+                    '--restore_path="$RESTORE_PATH"',
+                    f'--restore_epoch={FLAGS.offline_steps}',
+                    f'--restored_eval_file={f"eval_{plan_mode}.csv" if plan_mode else "eval.csv"}',
+                ],
+                LONG_JOB_RESOURCES if online_steps > DEFAULT_ONLINE_STEPS else DEFAULT_JOB_RESOURCES,
+                find_checkpoint=FIND_CHECKPOINT_TEMPLATE.format(offline_run_pattern=offline_run_pattern),
+            )
+            submit(script_path, dependency)
+            counts['online'] += 1
+
+    print(
+        f'{counts["offline"]} offline and {counts["online"]} online jobs {"written" if FLAGS.dry_run else "submitted"}, '
+        f'{counts["skipped"]} skipped.'
+    )
 
 
 if __name__ == '__main__':

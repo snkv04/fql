@@ -15,7 +15,7 @@ class TD3PlanAgent(GaussianPlannerMixin, TD3Agent):
 
     The critic and actor are trained exactly as in TD3. A dynamics model f(s, a) -> s' is trained alongside them on the
     same batches, with an MSE loss on normalized states, and is only used by `plan_actions`. It has its own optimizer,
-    like the critic and actor, and is updated at every step, like the critic.
+    like the critic and actor, and is updated at every step, like the critic (unless it is frozen).
     """
 
     dynamics: Any = None  # TrainState of the dynamics model.
@@ -46,9 +46,13 @@ class TD3PlanAgent(GaussianPlannerMixin, TD3Agent):
     def update(self, batch, full_update=True):
         """Update the TD3 networks (see TD3Agent.update) and the dynamics model."""
         agent, info = super().update(batch, full_update=full_update)
-        new_dynamics, dynamics_info = self.dynamics.apply_loss_fn(
-            loss_fn=lambda grad_params: self.dynamics_loss(batch, grad_params)
-        )
+        if self.config['freeze_dynamics']:
+            new_dynamics = self.dynamics
+            _, dynamics_info = self.dynamics_loss(batch, self.dynamics.params)
+        else:
+            new_dynamics, dynamics_info = self.dynamics.apply_loss_fn(
+                loss_fn=lambda grad_params: self.dynamics_loss(batch, grad_params)
+            )
         info.update({f'dynamics/{k}': v for k, v in dynamics_info.items()})
         return agent.replace(dynamics=new_dynamics), info
 

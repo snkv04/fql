@@ -144,7 +144,15 @@ def setup_wandb(
         save_code=True,
     )
 
-    run = wandb.init(**init_kwargs)
+    # When it starts, W&B creates and deletes a small temporary directory. On a network file system (e.g., with TMPDIR on
+    # NFS), deleting it sometimes fails with "Directory not empty" and crashes the job, so use the node's memory instead.
+    default_tempdir = tempfile.tempdir
+    if os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK):
+        tempfile.tempdir = '/dev/shm'
+    try:
+        run = wandb.init(**init_kwargs)
+    finally:
+        tempfile.tempdir = default_tempdir
 
     return run
 

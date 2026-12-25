@@ -125,25 +125,34 @@ class TD3Agent(flax.struct.PyTreeNode):
 
         The critic is updated at every call. When `full_update` is True, the actor is then updated against the updated
         critic, and both target networks are moved toward the updated networks.
+
+        A frozen critic or actor is not updated, and neither is its target network. Its loss is still computed, to keep
+        the diagnostics.
         """
         new_rng, critic_rng = jax.random.split(self.rng)
         info = {}
 
-        new_critic, critic_info = self.critic.apply_loss_fn(
-            loss_fn=lambda grad_params: self.critic_loss(batch, grad_params, critic_rng)
-        )
+        if self.config['freeze_critic']:
+            new_critic = self.critic
+            _, critic_info = self.critic_loss(batch, self.critic.params, critic_rng)
+        else:
+            new_critic, critic_info = self.critic.apply_loss_fn(
+                loss_fn=lambda grad_params: self.critic_loss(batch, grad_params, critic_rng)
+            )
         info.update({f'critic/{k}': v for k, v in critic_info.items()})
         agent = self.replace(critic=new_critic, rng=new_rng)
 
         if full_update:
-            new_actor, actor_info = agent.actor.apply_loss_fn(
-                loss_fn=lambda grad_params: agent.actor_loss(batch, grad_params)
-            )
+            if self.config['freeze_actor']:
+                _, actor_info = agent.actor_loss(batch, agent.actor.params)
+            else:
+                new_actor, actor_info = agent.actor.apply_loss_fn(
+                    loss_fn=lambda grad_params: agent.actor_loss(batch, grad_params)
+                )
+                agent = agent.replace(actor=agent.target_update(new_actor, 'actor'))
             info.update({f'actor/{k}': v for k, v in actor_info.items()})
-            agent = agent.replace(
-                critic=agent.target_update(agent.critic, 'critic'),
-                actor=agent.target_update(new_actor, 'actor'),
-            )
+            if not self.config['freeze_critic']:
+                agent = agent.replace(critic=agent.target_update(agent.critic, 'critic'))
 
         return agent, info
 
@@ -239,6 +248,10 @@ def get_config():
             actor_fc_scale=0.01,  # Final layer initialization scale for actor.
             alpha=0.0,  # Actor BC coefficient (0: plain TD3).
             online_alpha=ml_collections.config_dict.placeholder(float),  # alpha during online fine-tuning (None: use alpha).
+            freeze_actor_online=False,  # Whether to freeze the actor (and target actor) during online fine-tuning.
+            freeze_critic_online=False,  # Whether to freeze the critic (and target critic) during online fine-tuning.
+            freeze_actor=False,  # Whether the actor is frozen (set automatically from freeze_actor_online).
+            freeze_critic=False,  # Whether the critic is frozen (set automatically from freeze_critic_online).
             actor_freq=2,  # Actor (and target network) update frequency.
             actor_noise=0.2,  # Std of the target policy smoothing noise, and of the collection noise at temperature 1.
             actor_noise_clip=0.5,  # Clipping threshold of the target policy smoothing and collection noise.

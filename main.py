@@ -1,11 +1,13 @@
 import os
 import platform
 
+import csv
 import glob
 import json
 import pickle
 import random
 import time
+from collections import defaultdict
 
 import imageio
 import jax
@@ -35,6 +37,7 @@ FLAGS = flags.FLAGS
 
 flags.DEFINE_string('run_group', 'Debug', 'Run group.')
 flags.DEFINE_integer('seed', 0, 'Random seed.')
+flags.DEFINE_enum('wandb_mode', 'online', ['online', 'offline'], 'W&B mode (offline: do not upload the run).')
 flags.DEFINE_string('env_name', 'cube-double-play-singletask-v0', 'Environment (dataset) name.')
 flags.DEFINE_string('save_dir', 'exp/', 'Save directory.')
 flags.DEFINE_string(
@@ -47,6 +50,12 @@ flags.DEFINE_string(
     'the rows of its train.csv and eval.csv up to --restore_epoch are copied into this run\'s logs.',
 )
 flags.DEFINE_integer('restore_epoch', None, 'Step of the checkpoint to resume from (params_<restore_epoch>.pkl).')
+flags.DEFINE_string(
+    'restored_eval_file',
+    'eval.csv',
+    'File of the restored run (see --restore_path) whose rows up to --restore_epoch are copied into this run\'s eval.csv. '
+    'Use eval_<name>.csv for a mode of the restored run\'s --extra_evals, if this run evaluates in that mode.',
+)
 
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of offline steps.')
 flags.DEFINE_integer('online_steps', 0, 'Number of online steps.')
@@ -73,6 +82,13 @@ flags.DEFINE_bool(
     'instead of its policy. The candidates of iql_plan and td3_plan are the policy\'s deterministic action and actions with noise '
     'of --collection_temperature. Requires '
     '--agent.plan_horizon > 0 or --agent.plan_samples > 1, and --agent.plan_execute_steps=1.',
+)
+flags.DEFINE_list(
+    'extra_evals',
+    [],
+    'Additional ways to evaluate a planning agent at every evaluation step, as <name>:<plan_horizon>:<plan_samples> (e.g., '
+    '"no-plan:0:1,no-rollout:0:32"; 0:1 uses the policy without the planner). The results are saved in eval_<name>.csv '
+    '(and in W&B as evaluation_<name>/*). They do not affect training, or the usual evaluation in eval.csv.',
 )
 flags.DEFINE_bool(
     'collect_with_planner',
@@ -241,6 +257,38 @@ def get_anchor_idxs(dataset, fraction, unit, seed):
     return np.concatenate([np.arange(dataset.initial_locs[e], dataset.terminal_locs[e] + 1) for e in episodes])
 
 
+def get_extra_evals(config):
+    """Return the (name, agent config overrides, whether to use the planner) of each mode in --extra_evals."""
+    extra_evals = []
+    for extra_eval in FLAGS.extra_evals:
+        assert config['agent_name'] in PLAN_AGENTS, f'--extra_evals requires a planning agent ({", ".join(PLAN_AGENTS)}).'
+        name, horizon, num_samples = extra_eval.split(':')
+        horizon, num_samples = int(horizon), int(num_samples)
+        assert horizon >= 0 and num_samples >= 1, f'Invalid planning setting in --extra_evals: {extra_eval}'
+        overrides = dict(plan_horizon=horizon, plan_samples=num_samples, plan_execute_steps=1)
+        extra_evals.append((name, overrides, (horizon, num_samples) != (0, 1)))
+    names = [name for name, _, _ in extra_evals]
+    assert all(names) and len(set(names)) == len(names), f'--extra_evals needs unique, nonempty names: {names}'
+    return extra_evals
+
+
+def run_extra_evals(agent, i, eval_env, config, extra_evals, extra_eval_loggers, timer):
+    """Evaluate the agent in each mode of `extra_evals` (see get_extra_evals), and log the results at step `i`."""
+    for name, overrides, use_planner in extra_evals:
+        with timer('eval'):
+            eval_info, _, _ = evaluate(
+                agent=agent.replace(config=agent.config.copy(overrides)),
+                env=eval_env,
+                config=config,
+                num_eval_episodes=FLAGS.eval_episodes,
+                eval_temperature=FLAGS.collection_temperature if use_planner else 0,
+                use_planner=use_planner,
+            )
+            wandb.log({f'evaluation_{name}/{k}': v for k, v in eval_info.items()}, step=i)
+            # The columns are named as in eval.csv, so that a run in this mode can copy them (--restored_eval_file).
+            extra_eval_loggers[name].log({f'evaluation/{k}': v for k, v in eval_info.items()}, step=i)
+
+
 def run_eval(agent, i, eval_env, config, eval_logger, timer, use_planner):
     """Evaluate the agent on `eval_env`, and log (and optionally save) the results at step `i`."""
     with timer('eval'):
@@ -281,11 +329,24 @@ def run_eval(agent, i, eval_env, config, eval_logger, timer, use_planner):
                     imageio.mimwrite(os.path.join(video_dir, f'episode_{j}.mp4'), render, fps=15, macro_block_size=1)
 
 
+def log_copied_rows_to_wandb(paths, max_step):
+    """Log the rows with step <= `max_step` of the CSV logs to W&B, in the order of their steps."""
+    metrics = defaultdict(dict)
+    for path in paths:
+        if os.path.exists(path):
+            with open(path, 'r', newline='') as f:
+                for row in csv.DictReader(f):
+                    metrics[int(row.pop('step'))].update({k: float(v) for k, v in row.items() if v != ''})
+    for step in sorted(step for step in metrics if step <= max_step):
+        wandb.log(metrics[step], step=step)
+
+
 def resume_from_checkpoint(agent, config, train_logger, eval_logger):
     """Resume training from the checkpoint params_<--restore_epoch>.pkl of the run in --restore_path.
 
     The run continues at the step after the checkpoint. Its logs start with the rows of the restored run's train.csv and
-    eval.csv up to the checkpoint, so that they cover the whole run, as if it had not been interrupted.
+    eval.csv (or --restored_eval_file) up to the checkpoint, so that they cover the whole run, as if it had not been
+    interrupted. These rows are also logged to W&B.
 
     Returns:
         The restored agent, the first step to train, and the steps of the eval.csv rows copied from the restored run.
@@ -316,8 +377,13 @@ def resume_from_checkpoint(agent, config, train_logger, eval_logger):
     copied_eval_steps = []
     if os.path.exists(os.path.join(run_dir, 'train.csv')):
         train_logger.prefill(os.path.join(run_dir, 'train.csv'), max_step=epoch)
-    if os.path.exists(os.path.join(run_dir, 'eval.csv')):
-        copied_eval_steps = eval_logger.prefill(os.path.join(run_dir, 'eval.csv'), max_step=epoch)
+    eval_path = os.path.join(run_dir, FLAGS.restored_eval_file)
+    if os.path.exists(eval_path):
+        copied_eval_steps = eval_logger.prefill(eval_path, max_step=epoch)
+    else:
+        # A run without evaluations has no eval.csv, but another file is only given if it should exist.
+        assert FLAGS.restored_eval_file == 'eval.csv', f'--restored_eval_file does not exist: {eval_path}'
+    log_copied_rows_to_wandb([train_logger.path, eval_logger.path], max_step=epoch)
 
     print(f'Resuming at step {epoch + 1} from {run_dir}.')
     return agent, epoch + 1, copied_eval_steps
@@ -339,7 +405,7 @@ def main(_):
     # Set up logger.
     exp_name = get_exp_name(FLAGS.seed)
     resolve_default_flags_for_logging()
-    setup_wandb(project='fql', group=FLAGS.run_group, name=exp_name)
+    setup_wandb(project='fql', group=FLAGS.run_group, name=exp_name, mode=FLAGS.wandb_mode)
 
     FLAGS.save_dir = os.path.join(FLAGS.save_dir, wandb.run.project, FLAGS.save_subdir, FLAGS.run_group, exp_name)
     os.makedirs(FLAGS.save_dir, exist_ok=True)
@@ -364,12 +430,12 @@ def main(_):
         assert FLAGS.agent['agent_name'] == 'fql_plan', '--dynamics_finetuning_buffer is only supported for fql_plan.'
         assert not FLAGS.balanced_sampling, '--balanced_sampling overrides --dynamics_finetuning_buffer.'
     if FLAGS.warmup_steps > 0:
-        assert FLAGS.balanced_sampling or 'online' in [
+        assert FLAGS.balanced_sampling or {
             FLAGS.actor_finetuning_buffer,
             FLAGS.bc_finetuning_buffer,
             FLAGS.critic_finetuning_buffer,
             FLAGS.dynamics_finetuning_buffer,
-        ], 'Warm start requires at least one network to use the online buffer.'
+        } != {'offline'}, 'Warm start requires at least one network to use online data (online or combined buffer).'
     if FLAGS.online_steps > 0:
         assert 'visual' not in FLAGS.env_name, 'Online fine-tuning is currently not supported for visual environments.'
 
@@ -422,6 +488,7 @@ def main(_):
     # use the agent's planning setting (plan_horizon, plan_samples, planning_score).
     eval_with_planner = use_planner_for('eval_with_planner', config)
     collect_with_planner = use_planner_for('collect_with_planner', config)
+    extra_evals = get_extra_evals(config)
     if FLAGS.collect_with_planner and FLAGS.online_steps == 0:
         logging.warning('--collect_with_planner has no effect without online steps (--online_steps=0).')
     if FLAGS.eval_with_planner and FLAGS.eval_interval == 0:
@@ -431,6 +498,7 @@ def main(_):
     total_steps = FLAGS.offline_steps + FLAGS.online_steps
     train_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'train.csv'))
     eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval.csv'))
+    extra_eval_loggers = {name: CsvLogger(os.path.join(FLAGS.save_dir, f'eval_{name}.csv')) for name, _, _ in extra_evals}
 
     # Resume from a checkpoint, or start from scratch.
     start = 1
@@ -474,12 +542,10 @@ def main(_):
                 if config['agent_name'] in FQL_AGENTS:
                     if config['online_use_q_loss'] is not None:
                         online_overrides['use_q_loss'] = config['online_use_q_loss']
-                    module_names = ['bc', 'actor', 'critic']
-                    if 'freeze_dynamics_online' in config:
-                        module_names.append('dynamics')  # fql_plan's dynamics model can also be frozen.
-                    for module_name in module_names:
-                        if config[f'freeze_{module_name}_online']:
-                            online_overrides[f'freeze_{module_name}'] = True
+                # Each agent's config only has the flags of the networks that it can freeze.
+                for module_name in ['bc', 'actor', 'critic', 'value', 'dynamics']:
+                    if config.get(f'freeze_{module_name}_online', False):
+                        online_overrides[f'freeze_{module_name}'] = True
                 if online_overrides:
                     # Switch to the online config (the update is re-jitted since the config is static).
                     agent = agent.replace(config=agent.config.copy(online_overrides))
@@ -603,6 +669,7 @@ def main(_):
         # Evaluate agent.
         if FLAGS.eval_interval != 0 and (i == 1 or i % FLAGS.eval_interval == 0):
             run_eval(agent, i, eval_env, config, eval_logger, timer, eval_with_planner)
+            run_extra_evals(agent, i, eval_env, config, extra_evals, extra_eval_loggers, timer)
 
         # Save agent.
         if i % FLAGS.save_interval == 0:
@@ -637,6 +704,8 @@ def main(_):
 
     train_logger.close()
     eval_logger.close()
+    for extra_eval_logger in extra_eval_loggers.values():
+        extra_eval_logger.close()
 
 
 if __name__ == '__main__':
