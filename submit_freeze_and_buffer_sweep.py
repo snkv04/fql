@@ -365,10 +365,13 @@ def main(_):
         os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
 
     queued_jobs = {} if FLAGS.force else get_queued_jobs()
-    counts = dict(offline=0, online=0, skipped=0)
+    counts = dict(offline=0, online=0, skipped_offline=0, skipped_online=0)
 
-    def find_existing(script_name, run_group, seed, expected):
-        """Return (completed run folder or None, ID of the pending or running job or None), and report them."""
+    def find_existing(stage, script_name, run_group, seed, expected):
+        """Return (completed run folder or None, ID of the pending or running job or None), and report them.
+
+        Existing jobs are counted as skipped for the stage ('offline' or 'online').
+        """
         if FLAGS.force:
             return None, None
         completed_run = find_completed_run(get_run_group_dir(run_group), seed)
@@ -380,7 +383,7 @@ def main(_):
             print(f'[skip: pending or running] {script_name} (job {job_id})')
         else:
             return None, None
-        counts['skipped'] += 1
+        counts[f'skipped_{stage}'] += 1
         return completed_run, job_id
 
     jobs = [(agent_name, *config) for agent_name in FLAGS.agents for config in CONFIGS[agent_name]]
@@ -424,7 +427,7 @@ def main(_):
             'agent.plan_horizon': FLAGS.plan_horizon,
             'agent.plan_samples': FLAGS.plan_samples,
         }
-        offline_run, offline_job_id = find_existing(script_name, offline_group, seed, offline_expected)
+        offline_run, offline_job_id = find_existing('offline', script_name, offline_group, seed, offline_expected)
         if offline_run is None and offline_job_id is None:
             script_path = os.path.join(script_dir, script_name)
             write_script(
@@ -475,7 +478,7 @@ def main(_):
                 'agent.plan_horizon': plan_horizon,
                 'agent.plan_samples': plan_samples,
             }
-            if find_existing(script_name, run_group, seed, arm_expected) != (None, None):
+            if find_existing('online', script_name, run_group, seed, arm_expected) != (None, None):
                 continue
 
             script_path = os.path.join(script_dir, script_name)
@@ -507,7 +510,7 @@ def main(_):
 
     print(
         f'{counts["offline"]} offline and {counts["online"]} online jobs {"written" if FLAGS.dry_run else "submitted"}, '
-        f'{counts["skipped"]} skipped.'
+        f'{counts["skipped_offline"]} offline and {counts["skipped_online"]} online jobs skipped.'
     )
 
 
