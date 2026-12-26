@@ -99,6 +99,15 @@ CONFIGS = {
         ('cube-double-play-singletask-task2-v0', '100', '0.99'),
     ],
 }
+# Run all 5 tasks of each environment, with the hyperparameters of its default task.
+CONFIGS = {
+    agent: [
+        (f'{env.split("-task")[0]}-task{task}-v0', alpha, discount)
+        for env, alpha, discount in configs
+        for task in range(1, 6)
+    ]
+    for agent, configs in CONFIGS.items()
+}
 
 # Agent -> flags passed to main.py in all of its jobs.
 AGENT_FLAGS = {
