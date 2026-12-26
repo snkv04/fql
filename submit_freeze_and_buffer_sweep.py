@@ -192,7 +192,7 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 
 #SBATCH --time={time}
 #SBATCH --mem={mem}
-#SBATCH --partition=gpus
+#SBATCH --partition=3090-gcondo
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 # Nodes in excluded_nodes.txt.
@@ -216,8 +216,9 @@ cd {repo_dir}/
 source .venv/bin/activate
 unset LD_LIBRARY_PATH  # use .venv's own CUDA libs, not text-planning's from ~/.bashrc
 export LD_LIBRARY_PATH=$HOME/.mujoco/mujoco210/bin  # MuJoCo 2.1.0 for mujoco_py (needed by D4RL)
+module load mesa/25.0.5-2kqs  # provides libOSMesa for MUJOCO_GL=osmesa (dm_control imports OpenGL)
 export MUJOCO_PY_FORCE_CPU=1  # Use mujoco_py's CPU build on GPU nodes (only D4RL physics needs it; no rendering)
-export TMPDIR=/cs/data/people/svangaru/tmp  # Node-local /ltmp can be full
+export TMPDIR=/users/svangaru/scratch/tmp
 mkdir -p "$TMPDIR"
 {find_checkpoint}python main.py \\
     {main_flags}
