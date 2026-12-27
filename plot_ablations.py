@@ -7,8 +7,9 @@ one figure with the combined fine-tuning buffer (offline dataset + online data) 
 online-only figures also show the combined buffer's default planner as a grey dotted reference curve (with a frozen BC
 prior in planning_frozen-bc, so that only the buffer differs).
 
-By default, each figure has one panel per environment (side by side) with its default task. With --tasks=all, each
-environment has a row with its 5 tasks and their average. Each row becomes two rows of panels: success rate above and
+By default (--tasks=single), each figure has one panel per environment (side by side) with its default task. With
+--tasks=average, these panels average the environment's 5 tasks instead. With --tasks=all, each environment has a row
+with its 5 tasks and their average. Each row becomes two rows of panels: success rate above and
 episode return below, with training steps on the x axis and one curve per sweep arm. If an arm has several seeds, the
 curve is their mean and the shaded band spans their min and max. In the panel that averages the tasks, each seed's curve
 is its mean over the tasks (at the evaluation steps that all tasks share), and the curve and band are then taken over
@@ -46,9 +47,10 @@ flags.DEFINE_string(
 flags.DEFINE_list('agents', ['fql_plan', 'iql_plan', 'td3_plan'], 'Agents to plot (keys of ENVS).')
 flags.DEFINE_enum(
     'tasks',
-    'default',
-    ['default', 'all'],
-    "Whether to plot only each environment's default task, or all 5 tasks and their average (<figure>_all-tasks).",
+    'single',
+    ['single', 'average', 'all'],
+    "Whether to plot only each environment's default task, only the average of its 5 tasks (<figure>_average), or all "
+    '5 tasks and their average (<figure>_all-tasks).',
 )
 flags.DEFINE_string('run_group_prefix', 'freeze-buffer', 'Prefix of the run group folders.')
 flags.DEFINE_string(
@@ -81,12 +83,14 @@ def get_env_rows(agent):
     def panel(env, task, hparams):
         return f'{agent}_{env}-task{task}{hparams}', f'{env}-task{task}'
 
-    if FLAGS.tasks == 'default':
+    if FLAGS.tasks == 'single':
         return [[panel(env, task, hparams) for env, task, hparams in ENVS[agent]]]
     rows = []
     for env, _, hparams in ENVS[agent]:
         tasks = [panel(env, task, hparams) for task in range(1, 6)]
-        rows.append([*tasks, (tuple(name for name, _ in tasks), f'{env}-all_tasks')])
+        rows.append([*tasks, (tuple(name for name, _ in tasks), f'{env} ({len(tasks)} tasks)')])
+    if FLAGS.tasks == 'average':
+        return [[row[-1] for row in rows]]
     return rows
 
 
@@ -306,7 +310,7 @@ def plot_figure(agent, name, curves):
                 f'final {values.mean(0)[-1]:.3f}'
             )
         if is_top:
-            # Titles longer than the per-task ones (e.g. antmaze-large-navigate-all_tasks) are shrunk to fit the panel.
+            # Titles longer than the per-task ones (e.g. antmaze-large-navigate (5 tasks)) are shrunk to fit the panel.
             ax.set_title(title, fontsize=19.5 * min(1, 28 / len(title)), pad=12, family='monospace')
         if metric == 'evaluation/success':
             ax.set_ylim(-0.03, 1.03)
@@ -341,7 +345,7 @@ def plot_figure(agent, name, curves):
         if ncol == 1 or legend.get_window_extent(fig.canvas.get_renderer()).width <= 0.98 * fig.bbox.width:
             break
         legend.remove()
-    suffix = '_all-tasks' if FLAGS.tasks == 'all' else ''
+    suffix = {'single': '', 'average': '_average', 'all': '_all-tasks'}[FLAGS.tasks]
     out_path = os.path.join(FLAGS.out_dir, agent, f'{name}{suffix}.{FLAGS.format}')
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     fig.savefig(out_path, dpi=200)
