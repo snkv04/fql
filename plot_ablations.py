@@ -1,10 +1,11 @@
 """Plot evaluation success rate and episode return over training for the freeze-and-buffer sweep ablations.
 
-Makes four figures per agent (fql_plan, iql_plan, and td3_plan) of the runs of submit_freeze_and_buffer_sweep.py: the
-planning ablation (default planner vs. no planning vs. no rollouts, for fql_plan also with a frozen BC prior) and the
-freezing ablation (default planner vs. each frozen subset of networks), each with the combined fine-tuning buffer
-(offline dataset + online data) and with online data only. The online-only figures also show the combined buffer's
-default planner as a grey dotted reference curve.
+Makes figures per agent (fql_plan, iql_plan, and td3_plan) of the runs of submit_freeze_and_buffer_sweep.py: the
+planning ablation (default planner vs. no planning vs. no rollouts), for fql_plan also the same ablation with a frozen
+BC prior (planning_frozen-bc), and the freezing ablation (default planner vs. each frozen subset of networks). Each has
+one figure with the combined fine-tuning buffer (offline dataset + online data) and one with online data only. The
+online-only figures also show the combined buffer's default planner as a grey dotted reference curve (with a frozen BC
+prior in planning_frozen-bc, so that only the buffer differs).
 
 By default, each figure has one panel per environment (side by side) with its default task. With --tasks=all, each
 environment has a row with its 5 tasks and their average. Each row becomes two rows of panels: success rate above and
@@ -108,7 +109,7 @@ PLANNING = [
     ('No planning (H=0, N=1)', '_no-plan', solid(ORANGE)),
     ('No rollouts (H=0, N=32)', '_no-rollout', solid(GREEN)),
 ]
-# The color is the way of acting, and dashed curves have a frozen BC prior.
+# The same curves with a frozen BC prior (fql_plan only), in the same colors but dashed.
 PLANNING_FROZEN_BC = [
     ('Default planner, frozen BC', '_frz-bc', dashed(BLUE)),
     ('No planning, frozen BC', '_no-plan_frz-bc', dashed(ORANGE)),
@@ -128,7 +129,8 @@ def only_dynamics(suffix):
 # Agent -> ablation name -> curves. The freezing ablation has all arms that act with the default planner.
 ABLATIONS = {
     'fql_plan': {
-        'planning': [curve for pair in zip(PLANNING, PLANNING_FROZEN_BC) for curve in pair],
+        'planning': PLANNING,
+        'planning_frozen-bc': PLANNING_FROZEN_BC,
         'freezing': [
             NOTHING_FROZEN,
             ('Frozen BC prior', '_frz-bc', solid(ORANGE)),
@@ -156,14 +158,17 @@ ABLATIONS = {
     },
 }
 # Reference curve of the online-only figures: the combined buffer's default planner (grey and dotted, without a band).
-REFERENCE = ('Default planner, offline + online data', 'combined', dict(color='#666666', linestyle=(0, (1, 1.5))))
+REFERENCE_STYLE = dict(color='#666666', linestyle=(0, (1, 1.5)))
+REFERENCE = ('Default planner, offline + online data', 'combined', REFERENCE_STYLE)
+# The reference of planning_frozen-bc also has a frozen BC prior, so that only the buffer differs.
+REFERENCE_FROZEN_BC = ('Default planner, frozen BC, offline + online data', 'combined_frz-bc', REFERENCE_STYLE)
 
 
 def get_figures(agent):
     """Return {figure name: curves}, where the curves are (label, sweep arm, plot style)."""
     return {
         f'{buffer}_{ablation}': [(label, f'{buffer}{suffix}', style) for label, suffix, style in curves]
-        + ([REFERENCE] if buffer == 'online' else [])
+        + ([REFERENCE_FROZEN_BC if ablation == 'planning_frozen-bc' else REFERENCE] if buffer == 'online' else [])
         for buffer in ['combined', 'online']
         for ablation, curves in ABLATIONS[agent].items()
     }
@@ -285,7 +290,7 @@ def plot_figure(agent, name, curves):
                 print(f'  [missing] {title} / {arm} / {metric}: no eval.csv found (for some seed of every task)')
                 continue
             phases = phases or arm_phases
-            is_reference = (label, arm, style) == REFERENCE
+            is_reference = (label, arm, style) in (REFERENCE, REFERENCE_FROZEN_BC)
             if len(values) > 1 and not is_reference:
                 ax.fill_between(steps, values.min(0), values.max(0), color=style['color'], alpha=0.15, linewidth=0)
             # The reference curve is thinner and drawn below the others. The first curve (the default planner) is drawn on
