@@ -13,6 +13,10 @@ All online curves are evaluated on the checkpoints of arm A (fine-tuned dynamics
 so only the dynamics model differs. The exception is the training loss of the frozen model, which is from arm B, the run
 that was trained with it. The other results of arm B are only written to summary.csv.
 
+If --envs has several tasks of an environment, this also makes a figure of their average, <out_dir>/<env without task>.pdf.
+The curves are averaged over tasks within each seed (geometric mean for the losses, which have a log scale), so the bands
+still only show the variation across seeds. It only uses the seeds that all tasks have.
+
 The thin dotted lines are the values of a random ranking. All metrics are computed per state and then averaged. With
 several seeds, the curves are the mean over seeds and the bands span their min and max. The metrics are also written to
 <results_dir>/<env>/summary.csv, for all states and without those where a candidate reaches the goal, with the paired
@@ -181,6 +185,32 @@ def get_training_loss_curve(run_dirs, curve, offline_steps):
     return smooth({step: loss for step, loss in losses.items() if (step <= offline_steps) == (curve.arm == OFFLINE)})
 
 
+def get_seed_curves(summaries, run_dirs, offline_steps):
+    """Return the curves of a seed, {(metric, curve label): {step: value}}."""
+    seed_curves = {}
+    for panel in PANELS:
+        for curve in [*ONLINE_CURVES, OFFLINE_CURVE]:
+            if panel.metric == 'training_loss':
+                values = get_training_loss_curve(run_dirs, curve, offline_steps)
+            else:
+                values = get_metric_curve(summaries, curve, panel.metric, offline_steps)
+            seed_curves[panel.metric, curve.label] = values
+    return seed_curves
+
+
+def average_tasks(task_curves):
+    """Average the curves of a seed over tasks, from a list with the result of get_seed_curves for each task."""
+    log_scale = {panel.metric: panel.log_scale for panel in PANELS}
+    averages = {}
+    for metric, label in task_curves[0]:
+        curves = [c[metric, label] for c in task_curves]
+        steps = sorted(set.intersection(*(set(c) for c in curves)))
+        values = np.array([[c[s] for s in steps] for c in curves])
+        mean = np.exp(np.log(values).mean(0)) if log_scale[metric] else values.mean(0)
+        averages[metric, label] = dict(zip(steps, mean))
+    return averages
+
+
 # Plotting.
 
 
@@ -221,16 +251,12 @@ def style_panel(ax, panel, offline_steps):
     ax.spines[['top', 'right']].set_visible(False)
 
 
-def plot_figure(env, summaries, run_dirs, offline_steps, path):
-    """Plot all panels of a task, from {seed: summaries} and {seed: {arm: training run folder}}."""
+def plot_figure(title, curves, offline_steps, path):
+    """Plot all panels, from {seed: curves (see get_seed_curves)}."""
     fig, axes = plt.subplots(2, 3, figsize=(5.9 * 3, 4.6 * 2), sharex=True, constrained_layout=True)
     for ax, panel in zip(axes.flat, PANELS):
         for curve in [*ONLINE_CURVES, OFFLINE_CURVE]:
-            if panel.metric == 'training_loss':
-                seed_curves = [get_training_loss_curve(dirs, curve, offline_steps) for dirs in run_dirs.values()]
-            else:
-                seed_curves = [get_metric_curve(s, curve, panel.metric, offline_steps) for s in summaries.values()]
-            plot_curve(ax, curve, seed_curves)
+            plot_curve(ax, curve, [c[panel.metric, curve.label] for c in curves.values()])
         style_panel(ax, panel, offline_steps)
     for ax in axes[-1]:
         ax.set_xlabel('Steps')
@@ -245,7 +271,7 @@ def plot_figure(env, summaries, run_dirs, offline_steps, path):
         columnspacing=1.2,
         handlelength=2.6,
     )
-    fig.suptitle(env, fontsize=19.5, family='monospace')
+    fig.suptitle(title, fontsize=19.5, family='monospace')
     fig.get_layout_engine().set(rect=(0, 0, 1, 0.985))  # Adds a small space below the title.
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     fig.savefig(path, dpi=200)
@@ -267,6 +293,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    task_curves = defaultdict(dict)  # {environment without task: {env: {seed: curves}}}
     for env in args.envs.split(','):
         env_dir = os.path.join(args.results_dir, env)
         seed_dirs = {int(os.path.basename(d)[2:]): d for d in sorted(glob.glob(os.path.join(env_dir, 'sd*')))}
@@ -276,12 +303,24 @@ def main():
             print(f'{env}: no results in {env_dir}.')
             continue
         write_summary_csv(os.path.join(env_dir, 'summary.csv'), summaries)
-        run_dirs = defaultdict(dict)
-        for seed in summaries:
-            for arm in [OFFLINE, ARM_A, ARM_B]:
-                run_dirs[seed][arm] = get_run_dir(args.sweep_dir, env, args.hparams, arm, seed)
-        path = os.path.join(args.out_dir, f'{env}.{args.format}')
-        plot_figure(env, summaries, run_dirs, args.offline_steps, path)
+        curves = {}
+        for seed, seed_summaries in summaries.items():
+            arms = [OFFLINE, ARM_A, ARM_B]
+            run_dirs = {arm: get_run_dir(args.sweep_dir, env, args.hparams, arm, seed) for arm in arms}
+            curves[seed] = get_seed_curves(seed_summaries, run_dirs, args.offline_steps)
+        plot_figure(env, curves, args.offline_steps, os.path.join(args.out_dir, f'{env}.{args.format}'))
+        task_curves[re.sub(r'-task\d+$', '', env)][env] = curves
+
+    for name, tasks in task_curves.items():
+        if len(tasks) < 2:
+            continue
+        seeds = sorted(set.intersection(*(set(curves) for curves in tasks.values())))
+        if not seeds:
+            print(f'{name}: no seed has results for all tasks.')
+            continue
+        averages = {seed: average_tasks([curves[seed] for curves in tasks.values()]) for seed in seeds}
+        print(f'{name}: average of {len(tasks)} tasks ({", ".join(tasks)}), seeds {seeds}.')
+        plot_figure(name, averages, args.offline_steps, os.path.join(args.out_dir, f'{name}.{args.format}'))
 
 
 if __name__ == '__main__':
