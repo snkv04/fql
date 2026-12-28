@@ -16,6 +16,8 @@ already have a file with the same settings are skipped.
 
 Example (from the root of the repository):
     python -m experiments.plan_ranking.eval_plan_ranking --env=cube-double-play-task1 --num_workers=12
+
+Locomotion environments (e.g., antsoccer) render a frame when they are created, so they need MUJOCO_GL=egl.
 """
 
 import os
@@ -153,6 +155,13 @@ def compute_dynamics_loss(agent, observations, actions, next_observations):
 # Simulator.
 
 
+def get_sim_attrs(env):
+    """Return the names of the (unwrapped) environment's attributes with its MjModel and MjData."""
+    # OGBench's manipulation environments use _model and _data, and its locomotion environments (Gymnasium's MujocoEnv)
+    # model and data.
+    return ('_model', '_data') if hasattr(env, '_data') else ('model', 'data')
+
+
 class CandidateSimulator:
     """Rolls out the planner's candidates in the simulator.
 
@@ -162,22 +171,24 @@ class CandidateSimulator:
 
     def __init__(self, env, num_samples):
         self.env = env.unwrapped
-        self.buffers = [mujoco.MjData(self.env._model) for _ in range(num_samples)]
+        model_attr, self.data_attr = get_sim_attrs(self.env)
+        self.model = getattr(self.env, model_attr)
+        self.buffers = [mujoco.MjData(self.model) for _ in range(num_samples)]
 
     def step(self, data, action):
         """Step the environment from `data` (in place), and return the next observation and whether it is at the goal."""
-        env_data = self.env._data
-        self.env._data = data
+        env_data = getattr(self.env, self.data_attr)
+        setattr(self.env, self.data_attr, data)
         try:
             observation, _, terminated, _, _ = self.env.step(action)
         finally:
-            self.env._data = env_data
+            setattr(self.env, self.data_attr, env_data)
         return observation, terminated
 
     def check_replay(self, state):
         """Check that stepping from the saved state reproduces the episode exactly."""
         data = self.buffers[0]
-        mujoco.mj_copyData(data, self.env._model, state.data)
+        mujoco.mj_copyData(data, self.model, state.data)
         observation, _ = self.step(data, state.action)
         assert np.array_equal(observation, state.next_observation), 'The saved simulator state is not exact.'
 
@@ -185,7 +196,7 @@ class CandidateSimulator:
         """Return the candidates' real scores (N,), whether each was at the goal at some step (N,), and the transitions
         (observations, actions, next observations) of all rollouts."""
         for data in self.buffers:
-            mujoco.mj_copyData(data, self.env._model, state.data)
+            mujoco.mj_copyData(data, self.model, state.data)
         observations = np.repeat(np.asarray(state.observation, dtype=np.float32)[None], len(self.buffers), axis=0)
         reached_goal = np.zeros(len(self.buffers), dtype=bool)
         transitions = []
@@ -208,6 +219,7 @@ def play_episode(env, agent, seed, key, num_states, rng):
         A uniform sample of (up to) `num_states` visited states, the episode length, and whether it was successful.
     """
     base = env.unwrapped
+    model_attr, data_attr = get_sim_attrs(base)
     np.random.seed(seed)
     observation, _ = env.reset(seed=seed)
     states = []
@@ -217,8 +229,9 @@ def play_episode(env, agent, seed, key, num_states, rng):
         slot = step if step < num_states else rng.integers(step + 1)
         keep = slot < num_states
         if keep:
-            data = mujoco.MjData(base._model)
-            mujoco.mj_copyData(data, base._model, base._data)
+            model = getattr(base, model_attr)
+            data = mujoco.MjData(model)
+            mujoco.mj_copyData(data, model, getattr(base, data_attr))
         key, action_key = jax.random.split(key)
         action = np.clip(np.array(agent.plan_actions(observation, action_key)[0]), -1, 1)
         next_observation, _, terminated, truncated, info = env.step(action)

@@ -5,11 +5,14 @@ Scripts are written to slurm_scripts/generated/plan_ranking/. Running a job agai
 Example:
     python -m experiments.plan_ranking.submit_plan_ranking --smoke --dry_run  # Two checkpoints of task 4.
     python -m experiments.plan_ranking.submit_plan_ranking --dry_run
+    python -m experiments.plan_ranking.submit_plan_ranking --env=antsoccer-arena-navigate --hparams=a30_g0.995 --dry_run
 """
 
 import argparse
 import os
 import subprocess
+
+from experiments.plan_ranking.common import HPARAMS
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -31,10 +34,10 @@ set -e
 cd {repo_dir}/
 source .venv/bin/activate
 unset LD_LIBRARY_PATH
-
+{env_setup}
 python -m experiments.plan_ranking.eval_plan_ranking \\
     {eval_flags}
-python -m experiments.plan_ranking.plot_plan_ranking --envs={env}
+python -m experiments.plan_ranking.plot_plan_ranking --envs={env} --hparams={hparams}
 echo "Finished $(date)"
 """
 
@@ -42,6 +45,7 @@ echo "Finished $(date)"
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--env', default='cube-double-play', help='Environment (without the task).')
+    parser.add_argument('--hparams', default=HPARAMS, help='Hyperparameters in the run groups.')
     parser.add_argument('--tasks', default='1,2,3,4,5')
     parser.add_argument('--seeds', default='0', help='Training seeds.')
     parser.add_argument(
@@ -62,10 +66,12 @@ def main():
     script_dir = os.path.join(REPO_DIR, 'slurm_scripts', 'generated', 'plan_ranking')
     os.makedirs(script_dir, exist_ok=True)
     os.makedirs(os.path.join(REPO_DIR, 'slurm_logs'), exist_ok=True)
+    # Locomotion environments render a frame when they are created.
+    env_setup = 'export MUJOCO_GL=egl\n' if args.env.startswith(('ant', 'humanoid', 'pointmaze')) else ''
     for task in args.tasks.split(','):
         env = f'{args.env}-task{task}'
         name = f'plan_ranking_{"smoke_" if args.smoke else ""}{env}'
-        eval_flags = [f'--env={env}', f'--seeds={args.seeds}', f'--num_workers={args.cpus}']
+        eval_flags = [f'--env={env}', f'--hparams={args.hparams}', f'--seeds={args.seeds}', f'--num_workers={args.cpus}']
         if args.smoke:
             eval_flags.append('--checkpoints=offline:1000000,online_frz-bc:2000000')
         script = SCRIPT_TEMPLATE.format(
@@ -77,6 +83,8 @@ def main():
             cpus=args.cpus,
             eval_flags=' \\\n    '.join(eval_flags),
             env=env,
+            hparams=args.hparams,
+            env_setup=env_setup,
         )
         path = os.path.join(script_dir, f'{name}.sh')
         with open(path, 'w') as f:
