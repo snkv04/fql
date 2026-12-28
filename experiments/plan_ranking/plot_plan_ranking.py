@@ -9,6 +9,10 @@ Makes one figure per task, <out_dir>/<env>.pdf, with these panels:
 - Training loss: dynamics loss during training, on each run's own batches (from train.csv, smoothed).
 - Rollout loss: the same loss on the real transitions of the evaluated candidates.
 
+All online curves are evaluated on the checkpoints of arm A (fine-tuned dynamics), with the same actor, critic, and states,
+so only the dynamics model differs. The exception is the training loss of the frozen model, which is from arm B, the run
+that was trained with it. The other results of arm B are only written to summary.csv.
+
 The thin dotted lines are the values of a random ranking. All metrics are computed per state and then averaged. With
 several seeds, the curves are the mean over seeds and the bands span their min and max. The metrics are also written to
 <results_dir>/<env>/summary.csv, for all states and without those where a candidate reaches the goal, with the paired
@@ -46,7 +50,7 @@ from experiments.plan_ranking.common import (
 )
 
 # Importing plot_ablations also sets its fonts and text sizes (rcParams), so both kinds of figures look the same.
-from plot_ablations import BLUE, GREEN, ORANGE, REFERENCE_STYLE, dashed, solid
+from plot_ablations import BLUE, ORANGE, REFERENCE_STYLE, solid
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,6 +59,7 @@ class Curve:
     arm: str
     model: str  # As in ARM_MODELS of eval_plan_ranking.py.
     style: dict  # Color and line style.
+    training_arm: Optional[str] = None  # Run whose log has the model's training loss (None: not plotted).
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,12 +72,11 @@ class Panel:
 
 
 ONLINE_CURVES = [
-    Curve('A: fine-tuned dynamics', ARM_A, 'own', solid(BLUE)),
-    Curve('A: frozen dynamics', ARM_A, 'frozen', solid(ORANGE)),
-    Curve('B: frozen dynamics', ARM_B, 'own', dashed(GREEN)),
-    Curve('A: random dynamics', ARM_A, 'random', REFERENCE_STYLE),
+    Curve('Fine-tuned dynamics', ARM_A, 'own', solid(BLUE), training_arm=ARM_A),
+    Curve('Frozen dynamics', ARM_A, 'frozen', solid(ORANGE), training_arm=ARM_B),
+    Curve('Random dynamics', ARM_A, 'random', REFERENCE_STYLE),
 ]
-OFFLINE_CURVE = Curve('Offline (shared by A and B)', OFFLINE, 'own', solid('black'))
+OFFLINE_CURVE = Curve('Offline', OFFLINE, 'own', solid('black'), training_arm=OFFLINE)
 
 PANELS = [
     Panel('regret', 'Regret', chance=1),
@@ -169,10 +173,10 @@ def get_metric_curve(summaries, curve, metric, offline_steps):
 
 
 def get_training_loss_curve(run_dirs, curve, offline_steps):
-    """Return the smoothed training loss of a curve, or {} if its dynamics model was not used in a training run."""
-    if curve.model != 'own':
+    """Return the smoothed training loss of a curve, or {} if it has no training run (see Curve.training_arm)."""
+    if curve.training_arm is None:
         return {}
-    losses = load_training_loss(run_dirs[curve.arm])
+    losses = load_training_loss(run_dirs[curve.training_arm])
     # The offline and online parts are smoothed separately, since the loss jumps between them.
     return smooth({step: loss for step, loss in losses.items() if (step <= offline_steps) == (curve.arm == OFFLINE)})
 
@@ -235,22 +239,14 @@ def plot_figure(env, summaries, run_dirs, offline_steps, path):
         handles,
         labels,
         loc='outside lower center',
-        ncol=3,
+        ncol=4,
         frameon=False,
         prop={'weight': 'bold', 'size': 20},
         columnspacing=1.2,
         handlelength=2.6,
     )
-    # Only the task's name is monospace. A text has a single font, so the name is drawn on the title's empty first line.
-    title = fig.suptitle(
-        f'\nOnline data only ({len(summaries)} seed{"s" if len(summaries) > 1 else ""}). '
-        'A: frozen BC. B: frozen BC and dynamics.',
-        fontsize=19.5,
-    )
-    name = axes.flat[0].annotate(
-        env, (0.5, 1), xycoords=title, ha='center', va='top', fontsize=19.5, family='monospace', annotation_clip=False
-    )
-    name.set_in_layout(False)
+    fig.suptitle(env, fontsize=19.5, family='monospace')
+    fig.get_layout_engine().set(rect=(0, 0, 1, 0.985))  # Adds a small space below the title.
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     fig.savefig(path, dpi=200)
     plt.close(fig)
