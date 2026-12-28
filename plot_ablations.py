@@ -68,7 +68,11 @@ METRICS = [
 # submit_freeze_and_buffer_sweep.py. For online steps other than 1M, the hyperparameters end with them (e.g.,
 # '_a300_g0.99_3mon').
 ENVS = {
-    'fql_plan': [('antmaze-large-navigate', 1, '_a10_g0.995'), ('cube-double-play', 2, '_a1000_g0.995')],
+    'fql_plan': [
+        ('antmaze-large-navigate', 1, '_a10_g0.995'),
+        ('cube-double-play', 2, '_a1000_g0.995'),
+        ('antsoccer-arena-navigate', 4, '_a30_g0.995'),
+    ],
     'iql_plan': [('antmaze-large-navigate', 1, '_a0.03_g0.99'), ('cube-double-play', 2, '_a0.3_g0.99')],
     'td3_plan': [('antmaze-large-navigate', 1, '_a3_g0.99'), ('cube-double-play', 2, '_a100_g0.99')],
 }
