@@ -89,6 +89,7 @@ CONFIGS = {
     'fql_plan': [
         ('antmaze-large-navigate-singletask-task1-v0', '10', '0.995'),
         ('cube-double-play-singletask-task2-v0', '1000', '0.995'),
+        ('antsoccer-arena-navigate-singletask-task4-v0', '30', '0.995'),
     ],
     'iql_plan': [
         ('antmaze-large-navigate-singletask-task1-v0', '0.03', '0.99'),
@@ -136,6 +137,7 @@ DATASET_SIZES = {
     'cube-double-play-*': 1000000,
     'cube-triple-play-*': 3000000,
     'antmaze-large-navigate-*': 1000000,
+    'antsoccer-arena-navigate-*': 1000000,
 }
 # Default --buffer_size of main.py. --buffer_size is passed only when a job needs a larger buffer.
 DEFAULT_BUFFER_SIZE = 2000000
