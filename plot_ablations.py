@@ -9,11 +9,11 @@ prior in planning_frozen-bc, so that only the buffer differs).
 
 By default (--tasks=single), each figure has one panel per environment (side by side) with its default task. With
 --tasks=average, these panels average the environment's 5 tasks instead. With --tasks=all, each environment has a row
-with its 5 tasks and their average. Each row becomes two rows of panels: success rate above and
-episode return below, with training steps on the x axis and one curve per sweep arm. If an arm has several seeds, the
-curve is their mean and the shaded band spans their min and max. In the panel that averages the tasks, each seed's curve
-is its mean over the tasks (at the evaluation steps that all tasks share), and the curve and band are then taken over
-seeds as in the other panels; it stays empty until all tasks have runs.
+with its 5 tasks and their average. Each row becomes two rows of panels: success rate above and episode return below,
+with training steps on the x axis and one curve per sweep arm. If an arm has several seeds, the curve is their mean and
+the shaded band spans their min and max (drawn once for arms with the same offline part). In the panel that averages the
+tasks, each seed's curve is its mean over the tasks (at the evaluation steps that all tasks share), and the curve and
+band are then taken over seeds as in the other panels; it stays empty until all tasks have runs.
 
 The dashed vertical line is the start of online fine-tuning, and the thin dotted one the end of the warm start (if any).
 Arms that act in the same way share their offline evaluations, so their curves are the same until the dashed line. Arms
@@ -289,6 +289,7 @@ def plot_figure(agent, name, curves):
     handles = {}
     for ax, (env, title), metric, is_top, is_bottom in panels:
         phases = None
+        offline_bands = []  # (steps, values) of the offline parts whose band is already drawn.
         for label, arm, style in curves:
             if isinstance(env, tuple):
                 steps, values, arm_phases = load_task_average(env, arm, metric)
@@ -300,7 +301,21 @@ def plot_figure(agent, name, curves):
             phases = phases or arm_phases
             is_reference = (label, arm, style) in (REFERENCE, REFERENCE_FROZEN_BC)
             if len(values) > 1 and not is_reference:
-                ax.fill_between(steps, values.min(0), values.max(0), color=style['color'], alpha=0.15, linewidth=0)
+                # Arms with the same offline part only draw its band once (in the color of the first one), since
+                # overlapping bands would look darker.
+                offline_steps = arm_phases[0] if arm_phases else 0
+                offline = (steps[steps <= offline_steps], values[:, steps <= offline_steps])
+                is_drawn = any(all(map(np.array_equal, offline, band)) for band in offline_bands)
+                offline_bands.append(offline)
+                shown = steps >= offline_steps if is_drawn else np.ones(len(steps), dtype=bool)
+                ax.fill_between(
+                    steps[shown],
+                    values.min(0)[shown],
+                    values.max(0)[shown],
+                    color=style['color'],
+                    alpha=0.15,
+                    linewidth=0,
+                )
             # The reference curve is thinner and drawn below the others. The first curve (the default planner) is drawn on
             # top, so that the offline part that it shares with other arms has its color.
             if is_reference:
