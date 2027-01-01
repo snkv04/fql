@@ -52,6 +52,15 @@ FLAGS = flags.FLAGS
 
 flags.DEFINE_list('agents', ['fql_plan', 'iql_plan', 'td3_plan'], 'Agents to run (keys of CONFIGS).')
 flags.DEFINE_list('seeds', ['0'], 'Training seeds.')
+flags.DEFINE_list(
+    'envs',
+    None,
+    'Environments to run, as patterns with shell-style wildcards (e.g., "cube-double-*,antsoccer-*"; default: all in '
+    'CONFIGS).',
+)
+flags.DEFINE_list(
+    'arms', None, 'Online arms to run, as <buffer>[_<variant>] (e.g., "online,online_frz-bc"; default: all arms).'
+)
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of offline steps.')
 flags.DEFINE_integer(
     'online_steps', None, 'Number of online steps of all configurations (default: see get_online_steps).'
@@ -73,6 +82,7 @@ flags.DEFINE_string(
     'Name of the sweep: folder of the generated scripts (slurm_scripts/generated/<sweep_name>/) and of the runs '
     '(exp/fql/sweeps/<sweep_name>/<run_group>/).',
 )
+flags.DEFINE_enum('cluster', 'cs', ['cs', 'oscar'], 'Slurm cluster to submit to (key of CLUSTERS).')
 flags.DEFINE_bool('dry_run', False, 'Whether to only write the scripts without submitting them with sbatch.')
 flags.DEFINE_bool(
     'force',
@@ -142,6 +152,24 @@ DATASET_SIZES = {
 # Default --buffer_size of main.py. --buffer_size is passed only when a job needs a larger buffer.
 DEFAULT_BUFFER_SIZE = 2000000
 
+# Cluster -> its settings in the Slurm scripts. The nodes in excluded_nodes.txt are those of 'cs'.
+CLUSTERS = {
+    'cs': {
+        'partition': 'gpus',
+        'tmpdir': '/cs/data/people/svangaru/tmp  # Node-local /ltmp can be full',
+        'setup': '',
+        'exclude_nodes': True,
+    },
+    'oscar': {
+        'partition': '3090-gcondo',
+        'tmpdir': '/users/svangaru/scratch/tmp',
+        # Provides libOSMesa for MUJOCO_GL=osmesa (dm_control imports OpenGL). It extends LD_LIBRARY_PATH, so it must be
+        # loaded after the template sets that.
+        'setup': 'module load mesa/25.0.5-2kqs\n',
+        'exclude_nodes': False,
+    },
+}
+
 # Slurm resources of jobs with more than DEFAULT_ONLINE_STEPS online steps (others get DEFAULT_JOB_RESOURCES).
 DEFAULT_JOB_RESOURCES = {'time': '48:00:00', 'mem': '32G'}
 LONG_JOB_RESOURCES = {'time': '96:00:00', 'mem': '64G'}
@@ -203,7 +231,7 @@ SCRIPT_TEMPLATE = """#!/bin/bash
 
 #SBATCH --time={time}
 #SBATCH --mem={mem}
-#SBATCH --partition=gpus
+#SBATCH --partition={partition}
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 # Nodes in excluded_nodes.txt.
@@ -227,8 +255,8 @@ cd {repo_dir}/
 source .venv/bin/activate
 unset LD_LIBRARY_PATH  # use .venv's own CUDA libs, not text-planning's from ~/.bashrc
 export LD_LIBRARY_PATH=$HOME/.mujoco/mujoco210/bin  # MuJoCo 2.1.0 for mujoco_py (needed by D4RL)
-export MUJOCO_PY_FORCE_CPU=1  # Use mujoco_py's CPU build on GPU nodes (only D4RL physics needs it; no rendering)
-export TMPDIR=/cs/data/people/svangaru/tmp  # Node-local /ltmp can be full
+{setup}export MUJOCO_PY_FORCE_CPU=1  # Use mujoco_py's CPU build on GPU nodes (only D4RL physics needs it; no rendering)
+export TMPDIR={tmpdir}
 mkdir -p "$TMPDIR"
 {find_checkpoint}python main.py \\
     {main_flags}
@@ -302,6 +330,10 @@ def get_plan_mode(variant):
     return mode if mode in get_plan_modes() else ''
 
 
+def get_arm_name(buffer, variant):
+    return f'{buffer}_{variant}' if variant else buffer
+
+
 def get_run_group_dir(run_group):
     return os.path.join(REPO_DIR, 'exp', 'fql', 'sweeps', FLAGS.sweep_name, run_group)
 
@@ -324,8 +356,12 @@ def write_script(script_path, main_flags, resources, find_checkpoint=''):
     """Write the Slurm script that runs main.py with the flags."""
     if os.path.exists(script_path):
         logging.warning('Overwriting existing script %s.', script_path)
+    cluster = CLUSTERS[FLAGS.cluster]
     script = SCRIPT_TEMPLATE.format(
-        exclude_directive=get_exclude_directive(),
+        partition=cluster['partition'],
+        tmpdir=cluster['tmpdir'],
+        setup=cluster['setup'],
+        exclude_directive=get_exclude_directive() if cluster['exclude_nodes'] else '',
         repo_dir=REPO_DIR,
         find_checkpoint=find_checkpoint,
         main_flags=' \\\n    '.join(main_flags),
@@ -357,6 +393,9 @@ def main(_):
         assert agent_name in CONFIGS, f'Unknown agent {agent_name} (supported: {list(CONFIGS)}).'
         for env_name, _, _ in CONFIGS[agent_name]:
             assert get_warmup_steps(agent_name) < get_online_steps(env_name), 'The warm start must end before training.'
+    known_arms = {get_arm_name(b, v) for agent_name in FLAGS.agents for b in BUFFERS for v in VARIANTS[agent_name]}
+    unknown_arms = set(FLAGS.arms or []) - known_arms
+    assert not unknown_arms, f'Unknown arms {sorted(unknown_arms)} (supported: {sorted(known_arms)}).'
     assert FLAGS.offline_steps % FLAGS.offline_save_interval == 0, (
         '--offline_save_interval must divide --offline_steps, so that the last step has a checkpoint.'
     )
@@ -388,7 +427,13 @@ def main(_):
         counts[f'skipped_{stage}'] += 1
         return completed_run, job_id
 
-    jobs = [(agent_name, *config) for agent_name in FLAGS.agents for config in CONFIGS[agent_name]]
+    jobs = [
+        (agent_name, *config)
+        for agent_name in FLAGS.agents
+        for config in CONFIGS[agent_name]
+        if FLAGS.envs is None or any(fnmatch.fnmatch(config[0], pattern) for pattern in FLAGS.envs)
+    ]
+    assert jobs, f'No environment in CONFIGS matches --envs={FLAGS.envs}.'
     for (agent_name, env_name, alpha, discount), seed in itertools.product(jobs, FLAGS.seeds):
         online_steps = get_online_steps(env_name)
         warmup_steps = get_warmup_steps(agent_name)
@@ -468,7 +513,9 @@ def main(_):
         for (buffer, buffer_flags), (variant, variant_flags) in itertools.product(
             BUFFERS.items(), VARIANTS[agent_name].items()
         ):
-            arm_name = f'{buffer}_{variant}' if variant else buffer
+            arm_name = get_arm_name(buffer, variant)
+            if FLAGS.arms is not None and arm_name not in FLAGS.arms:
+                continue
             run_group = f'{FLAGS.run_group_prefix}_{online_config_name}_{arm_name}'
             script_name = f'train_{online_config_name}_{arm_name}_sd{seed}.sh'
             plan_mode = get_plan_mode(variant)

@@ -17,8 +17,8 @@ If --envs has several tasks of an environment, this also makes a figure of their
 The curves are averaged over tasks within each seed (geometric mean for the losses, which have a log scale), so the bands
 still only show the variation across seeds. It only uses the seeds that all tasks have.
 
-The thin dotted lines are the values of a random ranking. All metrics are computed per state and then averaged. With
-several seeds, the curves are the mean over seeds and the bands span their min and max. The metrics are also written to
+All metrics are computed per state and then averaged. With several seeds, the curves are the mean over seeds and the
+bands span their min and max. The metrics are also written to
 <results_dir>/<env>/summary.csv, for all states and without those where a candidate reaches the goal, with the paired
 difference between the frozen and the fine-tuned dynamics model.
 
@@ -70,7 +70,6 @@ class Curve:
 class Panel:
     metric: str
     label: str
-    chance: Optional[float] = None  # Value of a random ranking.
     ylim: Optional[tuple] = None
     log_scale: bool = False
 
@@ -83,10 +82,10 @@ ONLINE_CURVES = [
 OFFLINE_CURVE = Curve('Offline', OFFLINE, 'own', solid('black'), training_arm=OFFLINE)
 
 PANELS = [
-    Panel('regret', 'Regret', chance=1),
-    Panel('top1', 'Top-1 agreement', chance=1 / 32, ylim=(-0.03, 1.03)),
-    Panel('top5', 'Top-5 agreement', chance=5 / 32, ylim=(-0.03, 1.03)),
-    Panel('spearman', 'Spearman corr.', chance=0),
+    Panel('regret', 'Regret'),
+    Panel('top1', 'Top-1 agreement', ylim=(-0.03, 1.03)),
+    Panel('top5', 'Top-5 agreement', ylim=(-0.03, 1.03)),
+    Panel('spearman', 'Spearman corr.'),
     Panel('training_loss', 'Training loss', log_scale=True),
     Panel('rollout_loss', 'Rollout loss', log_scale=True),
 ]
@@ -240,8 +239,6 @@ def style_panel(ax, panel, offline_steps):
         ax.yaxis.set_major_locator(matplotlib.ticker.LogLocator(subs=(1, 2, 5)))
         ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _: f'{y:g}'))
         ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    if panel.chance is not None:
-        ax.axhline(panel.chance, color='black', linestyle=':', linewidth=1)
     if panel.ylim is not None:
         ax.set_ylim(*panel.ylim)
     ax.axvline(offline_steps, color='black', linestyle='--', linewidth=1)
