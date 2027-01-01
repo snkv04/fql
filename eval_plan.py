@@ -1,7 +1,7 @@
 """Evaluate saved checkpoints of one or more training runs (e.g., seeds) with a planning setting.
 
-The runs can be of a planning agent (fql_plan, iql_plan, or td3_plan). Runs of iql and td3 are also supported, but only
-with --plan_horizon=0 (best-of-N), since they have no dynamics model. For all agents but fql_plan, --plan_temperature
+The runs can be of a planning agent (fql_plan, ifql_plan, iql_plan, or td3_plan). Runs of iql and td3 are also
+supported, but only with --plan_horizon=0 (best-of-N), since they have no dynamics model. For iql and td3 agents, --plan_temperature
 sets the noise of the candidates, one of which is always the policy's deterministic action.
 
 Example:
@@ -36,7 +36,7 @@ from tqdm import trange
 
 from agents import agents
 from agents.iql_plan import get_config as get_iql_plan_config
-from agents.planning import PLAN_AGENTS, get_plan_kwargs, to_plan_agent
+from agents.planning import GAUSSIAN_PLAN_AGENTS, PLAN_AGENTS, get_plan_kwargs, to_plan_agent
 from agents.td3_plan import get_config as get_td3_plan_config
 from envs.env_utils import make_env_and_datasets
 from utils.datasets import Dataset
@@ -56,7 +56,7 @@ flags.DEFINE_float(
     'plan_temperature',
     None,
     'Temperature of the noise of the candidates (default: --collection_temperature of the training run). Not supported '
-    'by fql_plan.',
+    'by fql_plan and ifql_plan.',
 )
 flags.DEFINE_enum(
     'plan_q_agg', None, ['min', 'mean'], 'Q aggregation for scoring plans (default: that of the agent\'s config).'
@@ -231,9 +231,11 @@ def get_plan_setting(horizon, num_samples, planning_score, plan_execute_steps):
 
 
 def get_plan_temperature(train_flags):
-    """Return the temperature of the candidates' noise for a training run (None for fql_plan, which has none)."""
-    if train_flags['agent']['agent_name'] == 'fql_plan':
-        assert FLAGS.plan_temperature is None, '--plan_temperature is not supported by fql_plan.'
+    """Return the temperature of the candidates' noise for a training run (None for flow policies, which have
+    none)."""
+    agent_name = train_flags['agent']['agent_name']
+    if agent_name in PLAN_AGENTS and agent_name not in GAUSSIAN_PLAN_AGENTS:
+        assert FLAGS.plan_temperature is None, f'--plan_temperature is not supported by {agent_name}.'
         return None
     if FLAGS.plan_temperature is not None:
         return FLAGS.plan_temperature

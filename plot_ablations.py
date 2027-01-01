@@ -1,6 +1,7 @@
 """Plot evaluation success rate and episode return over training for the freeze-and-buffer sweep ablations.
 
-Makes figures per agent (fql_plan, iql_plan, and td3_plan) of the runs of submit_freeze_and_buffer_sweep.py: the
+Makes figures per agent (fql_plan, iql_plan, and td3_plan; also ifql_plan, with --agents=ifql_plan) of the runs of
+submit_freeze_and_buffer_sweep.py: the
 planning ablation (default planner vs. no planning vs. no rollouts), for fql_plan also the same ablation with a frozen
 BC prior (planning_frozen-bc), and the freezing ablation (default planner vs. each frozen subset of networks). Each has
 one figure with the combined fine-tuning buffer (offline dataset + online data) and one with online data only. The
@@ -73,6 +74,11 @@ ENVS = {
         ('cube-double-play', 2, '_a1000_g0.995'),
         ('antsoccer-arena-navigate', 4, '_a30_g0.995'),
     ],
+    'ifql_plan': [
+        ('antmaze-large-navigate', 1, '_g0.99'),
+        ('cube-double-play', 2, '_g0.99'),
+        ('antsoccer-arena-navigate', 4, '_g0.995'),
+    ],
     'iql_plan': [('antmaze-large-navigate', 1, '_a0.03_g0.99'), ('cube-double-play', 2, '_a0.3_g0.99')],
     'td3_plan': [('antmaze-large-navigate', 1, '_a3_g0.99'), ('cube-double-play', 2, '_a100_g0.99')],
 }
@@ -117,6 +123,12 @@ PLANNING = [
     ('No planning (H=0, N=1)', '_no-plan', solid(ORANGE)),
     ('No rollouts (H=0, N=32)', '_no-rollout', solid(GREEN)),
 ]
+# For ifql_plan, the same arms are the BC flow and IFQL's policy.
+PLANNING_IFQL = [
+    PLANNING[0],
+    ('BC policy (H=0, N=1)', '_no-plan', solid(ORANGE)),
+    ('IFQL (H=0, N=32)', '_no-rollout', solid(GREEN)),
+]
 # The same curves with a frozen BC prior (fql_plan only), in the same colors but dashed.
 PLANNING_FROZEN_BC = [
     ('Default planner, frozen BC', '_frz-bc', dashed(BLUE)),
@@ -147,6 +159,16 @@ ABLATIONS = {
             FROZEN_DYNAMICS,
             ('Frozen BC prior + dynamics', '_frz-bc-dyn', solid(DARK_GREEN)),
             only_dynamics('_frz-fql'),
+        ],
+    },
+    'ifql_plan': {
+        'planning': PLANNING_IFQL,
+        'freezing': [
+            NOTHING_FROZEN,
+            ('Frozen BC prior', '_frz-bc', solid(ORANGE)),
+            FROZEN_CRITIC,
+            FROZEN_DYNAMICS,
+            ('Frozen BC prior + dynamics', '_frz-bc-dyn', solid(DARK_GREEN)),
         ],
     },
     'iql_plan': {

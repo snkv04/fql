@@ -32,7 +32,9 @@ class IFQLAgent(flax.struct.PyTreeNode):
         """Compute the IQL value loss."""
         q1, q2 = self.network.select('target_critic')(batch['observations'], actions=batch['actions'])
         q = jnp.minimum(q1, q2)
-        v = self.network.select('value')(batch['observations'], params=grad_params)
+        # A frozen value network is evaluated with its current params (no gradient) to keep the diagnostics.
+        value_params = None if self.config['freeze_critic'] else grad_params
+        v = self.network.select('value')(batch['observations'], params=value_params)
         value_loss = self.expectile_loss(q - v, q - v, self.config['expectile']).mean()
 
         return value_loss, {
@@ -47,7 +49,8 @@ class IFQLAgent(flax.struct.PyTreeNode):
         next_v = self.network.select('value')(batch['next_observations'])
         q = batch['rewards'] + self.config['discount'] * batch['masks'] * next_v
 
-        q1, q2 = self.network.select('critic')(batch['observations'], actions=batch['actions'], params=grad_params)
+        critic_params = None if self.config['freeze_critic'] else grad_params
+        q1, q2 = self.network.select('critic')(batch['observations'], actions=batch['actions'], params=critic_params)
         critic_loss = ((q1 - q) ** 2 + (q2 - q) ** 2).mean()
 
         return critic_loss, {
@@ -68,7 +71,8 @@ class IFQLAgent(flax.struct.PyTreeNode):
         x_t = (1 - t) * x_0 + t * x_1
         vel = x_1 - x_0
 
-        pred = self.network.select('actor_flow')(batch['observations'], x_t, t, params=grad_params)
+        bc_params = None if self.config['freeze_bc'] else grad_params
+        pred = self.network.select('actor_flow')(batch['observations'], x_t, t, params=bc_params)
         actor_loss = jnp.mean((pred - vel) ** 2)
 
         return actor_loss, {
@@ -106,6 +110,15 @@ class IFQLAgent(flax.struct.PyTreeNode):
         )
         network.params[f'modules_target_{module_name}'] = new_target_params
 
+    def frozen_modules(self):
+        """Return the names of the network modules that are frozen (not updated)."""
+        frozen_modules = []
+        if self.config['freeze_bc']:
+            frozen_modules += ['actor_flow', 'actor_flow_encoder']
+        if self.config['freeze_critic']:
+            frozen_modules += ['critic', 'value']
+        return frozen_modules
+
     @jax.jit
     def update(self, batch):
         """Update the agent and return a new agent with information dictionary."""
@@ -115,9 +128,24 @@ class IFQLAgent(flax.struct.PyTreeNode):
             return self.total_loss(batch, grad_params, rng=rng)
 
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
-        self.target_update(new_network, 'critic')
+        # Restore the params of frozen modules, since Adam's momentum would otherwise keep updating them.
+        for module_name in self.frozen_modules():
+            if f'modules_{module_name}' in self.network.params:
+                new_network.params[f'modules_{module_name}'] = self.network.params[f'modules_{module_name}']
+
+        if not self.config['freeze_critic']:
+            self.target_update(new_network, 'critic')
 
         return self.replace(network=new_network, rng=new_rng), info
+
+    def compute_flow_actions(self, observations, noises):
+        """Compute actions from noises with the BC flow (Euler method). The observations must already be encoded."""
+        actions = noises
+        for i in range(self.config['flow_steps']):
+            t = jnp.full((*noises.shape[:-1], 1), i / self.config['flow_steps'])
+            vels = self.network.select('actor_flow')(observations, actions, t, is_encoded=True)
+            actions = actions + vels / self.config['flow_steps']
+        return jnp.clip(actions, -1, 1)
 
     @jax.jit
     def sample_actions(
@@ -133,7 +161,7 @@ class IFQLAgent(flax.struct.PyTreeNode):
         action_seed, noise_seed = jax.random.split(seed)
 
         # Sample `num_samples` noises and propagate them through the flow.
-        actions = jax.random.normal(
+        noises = jax.random.normal(
             action_seed,
             (
                 *observations.shape[:-1],
@@ -143,11 +171,7 @@ class IFQLAgent(flax.struct.PyTreeNode):
         )
         n_observations = jnp.repeat(jnp.expand_dims(observations, 0), self.config['num_samples'], axis=0)
         n_orig_observations = jnp.repeat(jnp.expand_dims(orig_observations, 0), self.config['num_samples'], axis=0)
-        for i in range(self.config['flow_steps']):
-            t = jnp.full((*observations.shape[:-1], self.config['num_samples'], 1), i / self.config['flow_steps'])
-            vels = self.network.select('actor_flow')(n_observations, actions, t, is_encoded=True)
-            actions = actions + vels / self.config['flow_steps']
-        actions = jnp.clip(actions, -1, 1)
+        actions = self.compute_flow_actions(n_observations, noises)
 
         # Pick the action with the highest Q-value.
         q = self.network.select('critic')(n_orig_observations, actions=actions).min(axis=0)
@@ -244,6 +268,10 @@ def get_config():
             expectile=0.9,  # IQL expectile.
             num_samples=32,  # Number of action samples for rejection sampling.
             flow_steps=10,  # Number of flow steps.
+            freeze_bc_online=False,  # Whether to freeze the BC flow during online fine-tuning.
+            freeze_critic_online=False,  # Whether to freeze the critic, its target, and V during online fine-tuning.
+            freeze_bc=False,  # Whether the BC flow is frozen (set automatically from freeze_bc_online).
+            freeze_critic=False,  # Whether the critic is frozen (set automatically from freeze_critic_online).
             encoder=ml_collections.config_dict.placeholder(str),  # Visual encoder name (None, 'impala_small', etc.).
         )
     )

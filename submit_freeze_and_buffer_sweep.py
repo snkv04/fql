@@ -1,5 +1,5 @@
 """Generate and submit Slurm scripts for the freezing and fine-tuning buffer ablation of the planning agents
-(offline-to-online fql_plan, iql_plan, and td3_plan).
+(offline-to-online fql_plan, iql_plan, and td3_plan; also ifql_plan, with --agents=ifql_plan).
 
 Each (agent, configuration, seed) has two stages:
 1. One offline job trains all networks on the offline dataset for offline_steps steps and saves checkpoints. At every
@@ -14,15 +14,16 @@ The arms are <buffer>[_<variant>] for each buffer and variant in the agent's VAR
 - Buffer: 'combined' trains all networks on the offline dataset and the online data, and 'online' only on the online data.
 - Variant: frz-* freezes some networks during online fine-tuning (--agent.freeze_*_online), no-plan acts with the policy
   instead of the planner (H=0, N=1), and no-rollout picks the best of plan_samples policy actions by Q, without the
-  dynamics model (H=0, N=plan_samples). Both apply to evaluation and online data collection.
+  dynamics model (H=0, N=plan_samples). Both apply to evaluation and online data collection. For ifql_plan, no-plan is
+  the BC flow, and no-rollout is IFQL's policy.
 
 iql_plan and td3_plan start with a warm start (WARMUP_STEPS) that only collects data, for both buffers, and add Gaussian
 noise to the collected actions (COLLECTION_TEMPERATURES). The warm start counts toward the online steps.
 
 Scripts are written to slurm_scripts/generated/<sweep_name>/. The run groups are
-<run_group_prefix>_<agent>_<env>_a<alpha>_g<discount>[_<N>on]_<arm> (or ..._g<discount>_offline for the offline job), so
-that seeds are grouped together on disk (exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B. The _<N>on part (e.g.,
-_3mon) is left out for DEFAULT_ONLINE_STEPS online steps.
+<run_group_prefix>_<agent>_<env>_a<alpha>_g<discount>[_<N>on]_<arm> (or ..._g<discount>_offline for the offline job;
+agents without an alpha have no _a<alpha>), so that seeds are grouped together on disk
+(exp/fql/sweeps/<sweep_name>/<run_group>/) and in W&B. The _<N>on part (e.g., _3mon) is left out for DEFAULT_ONLINE_STEPS online steps.
 
 Jobs that already completed, or are pending or running, are skipped, so running the script again only submits what is
 missing (and reuses the offline runs). Jobs use the code in the repository at the time they start, so do not edit it while
@@ -61,6 +62,7 @@ flags.DEFINE_list(
 flags.DEFINE_list(
     'arms', None, 'Online arms to run, as <buffer>[_<variant>] (e.g., "online,online_frz-bc"; default: all arms).'
 )
+flags.DEFINE_list('discounts', None, 'Discounts to run (e.g., "0.99"; default: all in CONFIGS).')
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of offline steps.')
 flags.DEFINE_integer(
     'online_steps', None, 'Number of online steps of all configurations (default: see get_online_steps).'
@@ -93,13 +95,20 @@ flags.DEFINE_bool(
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Agent -> configurations (environment, alpha, discount). Environment-specific flags (e.g., q_agg and network sizes) come
-# from utils/sweep_utils.py, except --buffer_size, which this script sets from DATASET_SIZES and the online steps.
+# Agent -> configurations (environment, alpha or None if it has none, discount). Environment-specific flags (e.g., q_agg
+# and network sizes) come from utils/sweep_utils.py, except --buffer_size, which this script sets from DATASET_SIZES and the online steps.
 CONFIGS = {
     'fql_plan': [
         ('antmaze-large-navigate-singletask-task1-v0', '10', '0.995'),
         ('cube-double-play-singletask-task2-v0', '1000', '0.995'),
         ('antsoccer-arena-navigate-singletask-task4-v0', '30', '0.995'),
+    ],
+    # cube-double has two discounts to compare (see --discounts).
+    'ifql_plan': [
+        ('antmaze-large-navigate-singletask-task1-v0', None, '0.99'),
+        ('cube-double-play-singletask-task2-v0', None, '0.99'),
+        ('cube-double-play-singletask-task2-v0', None, '0.995'),
+        ('antsoccer-arena-navigate-singletask-task4-v0', None, '0.995'),
     ],
     'iql_plan': [
         ('antmaze-large-navigate-singletask-task1-v0', '0.03', '0.99'),
@@ -123,6 +132,7 @@ CONFIGS = {
 # Agent -> flags passed to main.py in all of its jobs.
 AGENT_FLAGS = {
     'fql_plan': [],
+    'ifql_plan': [],
     'iql_plan': ['--agent.actor_loss=ddpgbc'],
     'td3_plan': [],
 }
@@ -201,6 +211,15 @@ VARIANTS = {
         'no-plan_frz-bc': freeze('bc'),
         'no-rollout': [],
         'no-rollout_frz-bc': freeze('bc'),
+    },
+    'ifql_plan': {
+        '': [],
+        'frz-critic': freeze('critic'),  # Also freezes V.
+        'frz-bc': freeze('bc'),
+        'frz-dyn': freeze('dynamics'),
+        'frz-bc-dyn': freeze('bc', 'dynamics'),
+        'no-plan': [],
+        'no-rollout': [],
     },
     'iql_plan': {
         '': [],
@@ -432,13 +451,15 @@ def main(_):
         for agent_name in FLAGS.agents
         for config in CONFIGS[agent_name]
         if FLAGS.envs is None or any(fnmatch.fnmatch(config[0], pattern) for pattern in FLAGS.envs)
+        if FLAGS.discounts is None or config[2] in FLAGS.discounts
     ]
-    assert jobs, f'No environment in CONFIGS matches --envs={FLAGS.envs}.'
+    assert jobs, f'Nothing in CONFIGS matches --envs={FLAGS.envs} and --discounts={FLAGS.discounts}.'
     for (agent_name, env_name, alpha, discount), seed in itertools.product(jobs, FLAGS.seeds):
         online_steps = get_online_steps(env_name)
         warmup_steps = get_warmup_steps(agent_name)
         buffer_size = get_buffer_size(env_name, online_steps)
-        config_name = f'{agent_name}_{get_env_tag(env_name)}_a{alpha}_g{discount}'
+        alpha_tag = '' if alpha is None else f'_a{alpha}'
+        config_name = f'{agent_name}_{get_env_tag(env_name)}{alpha_tag}_g{discount}'
 
         # Flags and expected settings of both the offline and the online jobs.
         common_flags = [
@@ -447,7 +468,7 @@ def main(_):
             f'--seed={seed}',
             f'--save_subdir=sweeps/{FLAGS.sweep_name}',
             f'--offline_steps={FLAGS.offline_steps}',
-            f'--agent.alpha={alpha}',
+            *([] if alpha is None else [f'--agent.alpha={alpha}']),
             f'--agent.discount={discount}',
             *AGENT_FLAGS[agent_name],
             *(f for f in get_env_extra_flags(env_name, agent_name) if not f.startswith('--buffer_size=')),
@@ -456,7 +477,7 @@ def main(_):
             'agent.agent_name': agent_name,
             'env_name': env_name,
             'offline_steps': FLAGS.offline_steps,
-            'agent.alpha': float(alpha),
+            **({} if alpha is None else {'agent.alpha': float(alpha)}),
             'agent.discount': float(discount),
         }
         if agent_name in COLLECTION_TEMPERATURES:
@@ -531,7 +552,8 @@ def main(_):
                 continue
 
             script_path = os.path.join(script_dir, script_name)
-            use_planner = (plan_horizon, plan_samples) != (0, 1)
+            # As in needs_planner of agents/planning.py (not imported, since it needs JAX).
+            use_planner = agent_name == 'ifql_plan' or (plan_horizon, plan_samples) != (0, 1)
             write_script(
                 script_path,
                 [

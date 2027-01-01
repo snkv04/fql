@@ -1,4 +1,4 @@
-"""Dynamics model and test-time planning shared by the planning agents (fql_plan, iql_plan, and td3_plan)."""
+"""Dynamics model and test-time planning shared by the planning agents (fql_plan, ifql_plan, iql_plan, and td3_plan)."""
 
 from functools import partial
 
@@ -13,13 +13,23 @@ from utils.networks import MLP
 
 # Planning agents whose policy is a deterministic action plus Gaussian noise (see GaussianPlannerMixin).
 GAUSSIAN_PLAN_AGENTS = ['iql_plan', 'td3_plan']
-PLAN_AGENTS = ['fql_plan', *GAUSSIAN_PLAN_AGENTS]
+PLAN_AGENTS = ['fql_plan', 'ifql_plan', *GAUSSIAN_PLAN_AGENTS]
+
+
+def needs_planner(agent_name, plan_horizon, plan_samples):
+    """Return whether the planning setting differs from the agent's policy (`sample_actions`).
+
+    With plan_horizon=0 and plan_samples=1, the planner only uses the policy, except for ifql_plan: its candidates come
+    from the BC flow, while its policy is already the best of `num_samples` of them.
+    """
+    return agent_name == 'ifql_plan' or (plan_horizon, plan_samples) != (0, 1)
 
 
 def get_plan_kwargs(agent_name, temperature, include_policy_action):
     """Return the keyword arguments of the agent's `plan_actions`, besides the observation and the seed.
 
-    fql_plan has none: its candidates come from the one-step policy, which has no temperature or noiseless action.
+    fql_plan and ifql_plan have none: their candidates come from flow policies, which have no temperature or noiseless
+    action.
     """
     if agent_name in GAUSSIAN_PLAN_AGENTS:
         return dict(temperature=temperature, include_policy_action=include_policy_action)
@@ -29,7 +39,8 @@ def get_plan_kwargs(agent_name, temperature, include_policy_action):
 def check_plan_config(config):
     """Check the planning settings of an agent config."""
     name = config['agent_name']
-    q_aggs = ['min', 'mean'] if name in GAUSSIAN_PLAN_AGENTS else [None, 'min', 'mean']
+    # Only fql_plan has a q_agg to fall back to.
+    q_aggs = [None, 'min', 'mean'] if name == 'fql_plan' else ['min', 'mean']
     assert config['encoder'] is None, f'{name} only supports state-based observations.'
     assert config['planning_score'] in ['last', 'best', 'all'], f'Unsupported planning_score: {config["planning_score"]}'
     assert config['plan_q_agg'] in q_aggs, f'Unsupported plan_q_agg: {config["plan_q_agg"]}'

@@ -1,6 +1,7 @@
 from agents.fql import FQLAgent
 from agents.fql_plan import FQLPlanAgent
 from agents.ifql import IFQLAgent
+from agents.ifql_plan import IFQLPlanAgent
 from agents.iql import IQLAgent
 from agents.iql_plan import IQLPlanAgent
 from agents.rebrac import ReBRACAgent
@@ -12,6 +13,7 @@ agents = dict(
     fql=FQLAgent,
     fql_plan=FQLPlanAgent,
     ifql=IFQLAgent,
+    ifql_plan=IFQLPlanAgent,
     iql=IQLAgent,
     iql_plan=IQLPlanAgent,
     rebrac=ReBRACAgent,

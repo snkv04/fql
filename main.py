@@ -18,7 +18,7 @@ from absl import app, flags, logging
 from ml_collections import config_flags
 
 from agents import agents
-from agents.planning import GAUSSIAN_PLAN_AGENTS, PLAN_AGENTS, get_plan_kwargs
+from agents.planning import GAUSSIAN_PLAN_AGENTS, PLAN_AGENTS, get_plan_kwargs, needs_planner
 from envs.env_utils import make_env_and_datasets
 from utils.datasets import Dataset, ReplayBuffer
 from utils.evaluation import evaluate, flatten
@@ -78,7 +78,7 @@ flags.DEFINE_bool(
 flags.DEFINE_bool(
     'eval_with_planner',
     False,
-    'Evaluate a planning agent (fql_plan, iql_plan, or td3_plan) with its planner (replanning at every step) '
+    'Evaluate a planning agent (fql_plan, ifql_plan, iql_plan, or td3_plan) with its planner (replanning at every step) '
     'instead of its policy. The candidates of iql_plan and td3_plan are the policy\'s deterministic action and actions with noise '
     'of --collection_temperature. Requires '
     '--agent.plan_horizon > 0 or --agent.plan_samples > 1, and --agent.plan_execute_steps=1.',
@@ -87,7 +87,8 @@ flags.DEFINE_list(
     'extra_evals',
     [],
     'Additional ways to evaluate a planning agent at every evaluation step, as <name>:<plan_horizon>:<plan_samples> (e.g., '
-    '"no-plan:0:1,no-rollout:0:32"; 0:1 uses the policy without the planner). The results are saved in eval_<name>.csv '
+    '"no-plan:0:1,no-rollout:0:32"; 0:1 uses the policy without the planner, or the BC flow for '
+    'ifql_plan). The results are saved in eval_<name>.csv '
     '(and in W&B as evaluation_<name>/*). They do not affect training, or the usual evaluation in eval.csv.',
 )
 flags.DEFINE_bool(
@@ -211,7 +212,8 @@ def use_planner_for(flag_name, config):
 
     The planner replans at every step, so it requires plan_execute_steps=1. With plan_horizon=0 and plan_samples=1, the
     planner would only use the policy (with the usual noise in data collection), so the policy is used directly instead
-    (with the same RNG usage as without the flag).
+    (with the same RNG usage as without the flag). For ifql_plan, this setting is the BC flow instead of the policy, so
+    it does use the planner.
     """
     if not FLAGS[flag_name].value:
         return False
@@ -231,7 +233,7 @@ def use_planner_for(flag_name, config):
             f'--agent.plan_execute_steps={config["plan_execute_steps"]}. (eval_plan.py can evaluate saved checkpoints '
             f'with plan_execute_steps > 1.)'
         )
-    if config['plan_horizon'] == 0 and config['plan_samples'] == 1:
+    if not needs_planner(config['agent_name'], config['plan_horizon'], config['plan_samples']):
         logging.warning(
             f'--{flag_name} is set with --agent.plan_horizon=0 and --agent.plan_samples=1, so the planner is not used '
             f'(it would only use the policy).'
@@ -266,7 +268,7 @@ def get_extra_evals(config):
         horizon, num_samples = int(horizon), int(num_samples)
         assert horizon >= 0 and num_samples >= 1, f'Invalid planning setting in --extra_evals: {extra_eval}'
         overrides = dict(plan_horizon=horizon, plan_samples=num_samples, plan_execute_steps=1)
-        extra_evals.append((name, overrides, (horizon, num_samples) != (0, 1)))
+        extra_evals.append((name, overrides, needs_planner(config['agent_name'], horizon, num_samples)))
     names = [name for name, _, _ in extra_evals]
     assert all(names) and len(set(names)) == len(names), f'--extra_evals needs unique, nonempty names: {names}'
     return extra_evals
